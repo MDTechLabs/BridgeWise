@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+interface IDecimals {
+    function decimals() external view returns (uint8);
+}
+
 /// @title TokenDecimalNormalizer
 /// @notice Validates and normalizes token amounts between chains that represent
 ///         the same economic asset with different decimal precisions (e.g. USDC
@@ -103,6 +107,16 @@ contract TokenDecimalNormalizer {
     // Errors
     // -----------------------------------------------------------------------
 
+    /// @notice Decimals of a registered pair cannot change: recorded amounts
+    ///         are denominated in them.
+    error DecimalsImmutable(uint32 chainId, bytes32 tokenId, uint8 registered, uint8 requested);
+
+    /// @notice The token reports different decimals from the ones supplied.
+    error DecimalsMismatch(address token, uint8 expected, uint8 actual);
+
+    /// @notice The address is not a token that reports its decimals.
+    error DecimalsUnreadable(address token);
+
     /// @notice Caller is not the contract owner.
     error Unauthorized();
 
@@ -150,7 +164,7 @@ contract TokenDecimalNormalizer {
     // Admin
     // -----------------------------------------------------------------------
 
-    /// @notice Register (or update) the decimal precision for `tokenId` on `chainId`.
+    /// @notice Register the decimal precision for `tokenId` on `chainId`.
     /// @param chainId The numeric chain identifier (e.g. 1 = Ethereum mainnet).
     /// @param tokenId An arbitrary 32-byte token identifier (e.g. keccak256 of
     ///                the symbol, or the EVM address left-padded to 32 bytes).
@@ -161,8 +175,31 @@ contract TokenDecimalNormalizer {
         uint8 decimals
     ) external {
         if (msg.sender != owner) revert Unauthorized();
+        _register(chainId, tokenId, decimals);
+    }
+
+    /// @notice Register a token deployed on this chain, checking the supplied
+    ///         decimals against what the token itself reports.
+    function registerLocalToken(address token, uint8 expectedDecimals) external {
+        if (msg.sender != owner) revert Unauthorized();
+        if (token.code.length == 0) revert DecimalsUnreadable(token);
+        try IDecimals(token).decimals() returns (uint8 actual) {
+            if (actual != expectedDecimals) revert DecimalsMismatch(token, expectedDecimals, actual);
+        } catch {
+            revert DecimalsUnreadable(token);
+        }
+        require(block.chainid <= type(uint32).max, "TokenDecimalNormalizer: chain id too large");
+        _register(uint32(block.chainid), bytes32(uint256(uint160(token))), expectedDecimals);
+    }
+
+    function _register(uint32 chainId, bytes32 tokenId, uint8 decimals) private {
         if (decimals > 38) revert InvalidDecimals(decimals);
         if (tokenId == bytes32(0)) revert InvalidTokenId(tokenId);
+
+        ChainTokenConfig storage existing = _configs[_configKey(chainId, tokenId)];
+        if (existing.registered && existing.decimals != decimals) {
+            revert DecimalsImmutable(chainId, tokenId, existing.decimals, decimals);
+        }
 
         _configs[_configKey(chainId, tokenId)] = ChainTokenConfig({
             decimals: decimals,

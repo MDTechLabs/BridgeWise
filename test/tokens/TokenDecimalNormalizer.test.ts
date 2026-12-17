@@ -80,13 +80,41 @@ describe("TokenDecimalNormalizer", () => {
       expect(await normalizer.getDecimals(STELLAR_CHAIN_ID, USDC_ID)).to.equal(7);
     });
 
-    it("lets the owner overwrite an existing config", async () => {
+    it("rejects changing the decimals of a registered pair", async () => {
       const { normalizer, owner } = await deploy();
 
       await normalizer.connect(owner).registerDecimalConfig(ETH_CHAIN_ID, USDC_ID, 6);
-      await normalizer.connect(owner).registerDecimalConfig(ETH_CHAIN_ID, USDC_ID, 8);
+      await expect(
+        normalizer.connect(owner).registerDecimalConfig(ETH_CHAIN_ID, USDC_ID, 8)
+      ).to.be.revertedWithCustomError(normalizer, "DecimalsImmutable");
+      await normalizer.connect(owner).registerDecimalConfig(ETH_CHAIN_ID, USDC_ID, 6);
 
-      expect(await normalizer.getDecimals(ETH_CHAIN_ID, USDC_ID)).to.equal(8);
+      expect(await normalizer.getDecimals(ETH_CHAIN_ID, USDC_ID)).to.equal(6);
+    });
+
+    it("checks a local token's own decimals at registration", async () => {
+      const { normalizer } = await deploy();
+      const token = await (await ethers.getContractFactory("FeeOnTransferToken")).deploy(0n);
+      const address = await token.getAddress();
+
+      await expect(normalizer.registerLocalToken(address, 6)).to.be.revertedWithCustomError(
+        normalizer,
+        "DecimalsMismatch"
+      );
+      await normalizer.registerLocalToken(address, 18);
+      const { chainId } = await ethers.provider.getNetwork();
+      expect(await normalizer.getDecimals(chainId, ethers.zeroPadValue(address, 32))).to.equal(18);
+    });
+
+    it("rejects an address that cannot report decimals", async () => {
+      const { normalizer, other } = await deploy();
+
+      for (const address of [other.address, await normalizer.getAddress()]) {
+        await expect(normalizer.registerLocalToken(address, 18)).to.be.revertedWithCustomError(
+          normalizer,
+          "DecimalsUnreadable"
+        );
+      }
     });
 
     it("reverts when a non-owner calls registerDecimalConfig", async () => {

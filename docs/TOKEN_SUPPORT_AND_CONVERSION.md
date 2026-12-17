@@ -27,3 +27,13 @@ Classification is a manual review. A token misclassified as `Standard` can still
 ```bash
 pnpm exec hardhat --config scripts/hardhat.token-adapter.config.ts test test/tokens/SupportedTokenVault.test.ts
 ```
+
+## Decimal registration
+
+`TokenDecimalNormalizer.registerLocalToken` reads `decimals()` from the token and rejects a value that differs from the one supplied, or an address that cannot report it. Remote-chain pairs cannot be read on-chain, so `registerDecimalConfig` still takes the owner's value.
+
+A registered pair's decimals can no longer be changed, because recorded amounts are denominated in them. Correcting a wrong registration means deploying a new normalizer.
+
+```bash
+pnpm exec hardhat --config scripts/hardhat.token-adapter.config.ts test test/tokens/TokenDecimalNormalizer.test.ts
+```
