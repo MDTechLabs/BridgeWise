@@ -14,6 +14,7 @@ import {
   RouteSimulationDifferentialReport,
   RouteSimulationTarget,
   SimulationDifferentialConfig,
+  classifySimulationRevert,
 } from './route-simulation-differential.types';
 
 @Injectable()
@@ -149,6 +150,7 @@ export class RouteSimulationDifferentialService {
     const failedEngines = engineResults.filter((r) => !r.success);
 
     if (this.config.requireRevertConsensus && successfulEngines.length > 0 && failedEngines.length > 0) {
+      const revertClassification = classifySimulationRevert(failedEngines[0].revertReason);
       return {
         routeId: route.routeId,
         status: 'REVERT_MISMATCH',
@@ -162,6 +164,7 @@ export class RouteSimulationDifferentialService {
           agreedOnRevert: false,
           discrepancyDescription: `Engines disagreed on success/revert: ${successfulEngines.length} succeeded, ${failedEngines.length} failed.`,
           recommendedAction: 'REJECT_ROUTE',
+          revertClassification,
         },
         evaluatedAt,
       };
@@ -169,6 +172,10 @@ export class RouteSimulationDifferentialService {
 
     if (successfulEngines.length === 0) {
       // All engines reverted
+      const classifications = failedEngines.map((engine) =>
+        classifySimulationRevert(engine.revertReason),
+      );
+      const primaryClassification = classifications[0];
       return {
         routeId: route.routeId,
         status: 'MATCH',
@@ -182,6 +189,7 @@ export class RouteSimulationDifferentialService {
           agreedOnRevert: true,
           discrepancyDescription: 'All simulation engines unanimously reverted execution.',
           recommendedAction: 'REJECT_ROUTE',
+          revertClassification: primaryClassification,
         },
         evaluatedAt,
       };

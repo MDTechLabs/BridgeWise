@@ -1,5 +1,6 @@
 import { RouteSimulationDifferentialService } from './route-simulation-differential.service';
 import {
+  classifySimulationRevert,
   ISimulationEngine,
   RouteSimulationTarget,
 } from './route-simulation-differential.types';
@@ -175,5 +176,16 @@ describe('RouteSimulationDifferentialService (#1282)', () => {
     const report = await service.evaluateRouteDifferential(mockRoute);
     expect(report.isAcceptable).toBe(false);
     expect(report.engineResults.some((r) => r.revertReason?.includes('RPC_TIMEOUT'))).toBe(true);
+  });
+
+  it('classifies simulation reverts into actionable quote errors', () => {
+    expect(classifySimulationRevert('ERC20: insufficient allowance')).toMatchObject({
+      code: 'INSUFFICIENT_ALLOWANCE',
+      retryable: true,
+    });
+    expect(classifySimulationRevert('TooLittleReceived')).toMatchObject({
+      code: 'SLIPPAGE_EXCEEDED',
+      retryable: true,
+    });
   });
 });

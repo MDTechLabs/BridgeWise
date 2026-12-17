@@ -28,6 +28,12 @@ export interface RouteQuote {
   validUntil?: string | number;
   /** Minimum amount the user is guaranteed to receive, in output token base units. */
   minReceivedAmount?: string;
+  /** Estimated destination output before fees/slippage, in output token base units. */
+  estimatedOutputAmount?: string;
+  /** Guaranteed destination output after fees/slippage, in output token base units. */
+  minimumOutputAmount?: string;
+  /** Slippage tolerance in basis points. */
+  slippageBps?: number;
   /** End-to-end fee breakdown across all route components. */
   fees?: {
     bridgeFee?: { amount: string; decimals: number; exchangeRateToUsd?: number };
@@ -148,6 +154,28 @@ export class RouteSorter {
   }
 
   /**
+   * Reject quotes that do not provide a valid, enforceable destination minimum.
+   */
+  static hasEnforceableMinimumOutput(route: RouteQuote): boolean {
+    const estimated = route.estimatedOutputAmount ?? route.outputAmount;
+    const minimum = route.minimumOutputAmount ?? route.minReceivedAmount;
+    if (!minimum || minimum.trim() === '') return false;
+
+    const estimatedValue = this.normalizeAmount(estimated, route.outputTokenDecimals);
+    const minimumValue = this.normalizeAmount(minimum, route.outputTokenDecimals);
+    if (!Number.isFinite(estimatedValue) || !Number.isFinite(minimumValue) ||
+        estimatedValue <= 0 || minimumValue <= 0 || minimumValue > estimatedValue) {
+      return false;
+    }
+
+    if (route.slippageBps !== undefined &&
+        (!Number.isInteger(route.slippageBps) || route.slippageBps < 0 || route.slippageBps > 10000)) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
    * Sort routes by given criteria, safely filtering or ranking failed/zero-liquidity,
    * stale, unsupported-intermediary and excessive-price-impact quotes last.
    */
@@ -164,6 +192,7 @@ export class RouteSorter {
       const isInvalid =
         route.status !== 'success' ||
         liquidity <= 0 ||
+        !this.hasEnforceableMinimumOutput(route) ||
         this.hasUnsupportedIntermediaryTokens(route, options) ||
         this.exceedsMaxPriceImpact(route, options) ||
         this.isStale(route, options);
@@ -178,20 +207,28 @@ export class RouteSorter {
       if (criteria === 'highest_output') {
         const outA = this.normalizeAmount(a.outputAmount, a.outputTokenDecimals);
         const outB = this.normalizeAmount(b.outputAmount, b.outputTokenDecimals);
-        return outB - outA;
+        if (outB !== outA) return outB - outA;
       }
-
-      if (criteria === 'lowest_gas') {
+      else if (criteria === 'lowest_gas') {
         const gasA = this.calculateDualUnitGasUsd(a);
         const gasB = this.calculateDualUnitGasUsd(b);
-        return gasA - gasB;
+        if (gasA !== gasB) return gasA - gasB;
       }
-
-      if (criteria === 'shortest_time') {
-        return a.estimatedTimeSeconds - b.estimatedTimeSeconds;
+      else if (criteria === 'shortest_time') {
+        if (a.estimatedTimeSeconds !== b.estimatedTimeSeconds) {
+          return a.estimatedTimeSeconds - b.estimatedTimeSeconds;
+        }
       }
-
-      return 0;
+      // Documented tie-breakers: minimum output, fee, time, provider, route id.
+      const minA = this.normalizeAmount(a.minimumOutputAmount ?? a.minReceivedAmount ?? '0', a.outputTokenDecimals);
+      const minB = this.normalizeAmount(b.minimumOutputAmount ?? b.minReceivedAmount ?? '0', b.outputTokenDecimals);
+      if (minB !== minA) return minB - minA;
+      const feeA = this.calculateDualUnitGasUsd(a);
+      const feeB = this.calculateDualUnitGasUsd(b);
+      if (feeA !== feeB) return feeA - feeB;
+      if (a.estimatedTimeSeconds !== b.estimatedTimeSeconds) return a.estimatedTimeSeconds - b.estimatedTimeSeconds;
+      if (a.provider !== b.provider) return a.provider.localeCompare(b.provider);
+      return a.id.localeCompare(b.id);
     });
 
     return [...validRoutes, ...invalidRoutes];
