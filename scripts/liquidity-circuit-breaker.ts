@@ -1,4 +1,9 @@
 export type LiquidityState = {
+  providerHealthy?: boolean;
+  providerTimeouts?: number;
+  maxProviderTimeouts?: number;
+  lowLiquidityFailure?: boolean;
+  unsafeFallback?: boolean;
   available: bigint;
   minReserve: bigint;
   depletionWindow: bigint;
@@ -30,6 +35,10 @@ export type CircuitBreakerReason =
   | 'invalid_state'
   | 'min_reserve_breached'
   | 'depletion_rate_breached'
+  | 'provider_unhealthy'
+  | 'provider_timeout_threshold_breached'
+  | 'low_liquidity_failure'
+  | 'unsafe_fallback_route'
   | 'expired_reservations_pending'
   | 'outstanding_obligations_exceed_reserve'
   | 'utilization_cap_breached'
@@ -109,6 +118,25 @@ export function evaluateCircuitBreaker(s: LiquidityState): CircuitBreakerDecisio
       reason: 'invalid_state',
       metrics: { ...baseMetrics, unhealthy: true },
     };
+  }
+
+  const timeoutCount = s.providerTimeouts ?? 0;
+  const timeoutLimit = s.maxProviderTimeouts ?? 1;
+  let providerReason: CircuitBreakerReason | undefined;
+  if (!Number.isSafeInteger(timeoutCount) || timeoutCount < 0 ||
+      !Number.isSafeInteger(timeoutLimit) || timeoutLimit < 1) {
+    providerReason = 'invalid_state';
+  } else if (s.providerHealthy === false) {
+    providerReason = 'provider_unhealthy';
+  } else if (timeoutCount >= timeoutLimit) {
+    providerReason = 'provider_timeout_threshold_breached';
+  } else if (s.lowLiquidityFailure) {
+    providerReason = 'low_liquidity_failure';
+  } else if (s.unsafeFallback) {
+    providerReason = 'unsafe_fallback_route';
+  }
+  if (providerReason) {
+    return { open: true, reason: providerReason, metrics: { ...baseMetrics, unhealthy: true } };
   }
 
   if (s.available < s.minReserve) {
@@ -205,6 +233,7 @@ export function canWithdraw(s: LiquidityState, amount: bigint): { allowed: boole
   if (amount > limit) return { allowed: false, reason: 'outstanding_obligations_exceed_reserve' };
   return { allowed: true, reason: 'ok' };
 }
-</｜｜DSML｜｜ parameter>
-</｜｜DSML｜｜ invoke>
-</｜｜DSML｜｜ calls>
+
+export function isRouteSelectionAllowed(state: LiquidityState): boolean {
+  return state.providerHealthy === true && !evaluateCircuitBreaker(state).open;
+}

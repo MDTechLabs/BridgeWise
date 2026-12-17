@@ -33,6 +33,8 @@ export interface ExecutionPreconditions {
   /** Route validity window (epoch ms). */
   routeValidFrom?: number;
   routeValidUntil?: number;
+  supportedAssets?: ReadonlyArray<string>;
+  minNativeBalance?: bigint;
   /** Optional balance/allowance checks. */
   balanceCheck?: {
     tokenAddress: string;
@@ -158,7 +160,7 @@ export class EVMSimulationGuard {
     const nowMs = this.now();
     if (
       (preconditions.routeValidFrom !== undefined && nowMs < preconditions.routeValidFrom) ||
-      (preconditions.routeValidUntil !== undefined && nowMs > preconditions.routeValidUntil)
+      (preconditions.routeValidUntil !== undefined && (!Number.isFinite(preconditions.routeValidUntil) || nowMs >= preconditions.routeValidUntil))
     ) {
       this.emitAlert(
         'ROUTE_EXPIRED',
@@ -169,6 +171,29 @@ export class EVMSimulationGuard {
         }] does not include ${nowMs}`
       );
       throw new Error('Route is outside its validity window');
+    }
+
+    if (preconditions.supportedAssets) {
+      const supportedAssets = new Set(preconditions.supportedAssets.map(asset => asset.toLowerCase()));
+      for (const check of [preconditions.balanceCheck, preconditions.allowanceCheck]) {
+        if (check && !supportedAssets.has(check.tokenAddress.toLowerCase())) {
+          throw new Error('Simulation preflight uses an unsupported asset');
+        }
+      }
+    }
+
+    const value = tx.value != null ? ethers.getBigInt(tx.value) : 0n;
+    const requiredNative = preconditions.minNativeBalance ?? 0n;
+    const minNativeBalance = value > requiredNative ? value : requiredNative;
+    if (minNativeBalance > 0n) {
+      if (typeof tx.from !== 'string' || !tx.from) {
+        throw new Error('Simulation preflight requires the native asset owner');
+      }
+      const balance = await this.withTimeout('getBalance', this.provider.getBalance(tx.from));
+      if (balance < minNativeBalance) {
+        this.emitAlert('INSUFFICIENT_BALANCE', target, nonce, 'Insufficient native balance');
+        throw new Error('Insufficient native balance');
+      }
     }
 
     // 4. Balance check

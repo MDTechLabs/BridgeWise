@@ -16,6 +16,14 @@ export interface RouteQuote {
   estimatedTimeSeconds: number;
   availableLiquidity?: string;
   status: 'success' | 'failed' | 'no_liquidity';
+  /** Optional provider fee breakdown (distinct from gas). */
+  providerFee?: {
+    amount: string;
+    decimals: number;
+    exchangeRateToUsd?: number;
+  };
+  /** Optional slippage tolerance in basis points. */
+  slippageBps?: number;
   /** Optional intermediary tokens traversed by the route (hop tokens). */
   intermediaryTokens?: string[];
   /** Optional list of supported intermediary tokens; when provided, routes using others are rejected. */
@@ -50,6 +58,57 @@ export interface RouteQuote {
 
 export type SortCriteria = 'highest_output' | 'lowest_gas' | 'shortest_time';
 
+export interface SupportedAsset {
+  chain: string;
+  /** Canonical asset identifier (e.g. "native", "wrapped-native", or contract address). */
+  asset: string;
+  decimals: number;
+  /** Whether this asset is a wrapped representation of the chain's native token. */
+  isWrappedNative?: boolean;
+}
+
+export interface SupportedAssetRegistry {
+  chains: Record<string, { assets: SupportedAsset[] }>;
+}
+
+export interface QuoteValidationResult {
+  valid: boolean;
+  reasons: string[];
+  normalizedFromAsset?: string;
+  normalizedToAsset?: string;
+}
+
+export interface QuoteComparisonSnapshot {
+  id: string;
+  provider: string;
+  fromChain: string;
+  toChain: string;
+  fromAsset: string;
+  toAsset: string;
+  principal: string;
+  providerFee: string;
+  gasFee: string;
+  minReceived: string;
+  estimatedTimeSeconds: number;
+  validUntil?: number;
+  status: RouteQuote['status'];
+  valid: boolean;
+  reasons: string[];
+}
+
+const NATIVE_ALIASES = new Set(['native', 'eth', 'sol', 'xlm', 'bnb', 'matic', 'avax', 'native-token']);
+const WRAPPED_NATIVE_ALIASES = new Set([
+  'wrapped-native',
+  'weth',
+  'wrapped-eth',
+  'wrapped-ether',
+  'wsol',
+  'wrapped-sol',
+  'wbnb',
+  'wmatic',
+  'wavax',
+]);
+
 export interface SortOptions {
   /** Current time used to evaluate quote validity windows. Defaults to Date.now(). */
   now?: number;
@@ -81,6 +140,139 @@ export class RouteSorter {
     const rawFee = this.normalizeAmount(gasFee.amount, gasFee.decimals);
     const rate = gasFee.exchangeRateToUsd ?? 1.0;
     return rawFee * rate;
+  }
+
+  /**
+   * Normalize a native-token or wrapped-native asset identifier to a canonical form.
+   * Returns the canonical identifier, or the trimmed lowercase input if not recognized.
+   */
+  static normalizeAssetIdentifier(asset: string): string {
+    const trimmed = (asset ?? '').trim().toLowerCase();
+    if (!trimmed) return '';
+    if (NATIVE_ALIASES.has(trimmed)) return 'native';
+    if (WRAPPED_NATIVE_ALIASES.has(trimmed)) return 'wrapped-native';
+    return trimmed;
+  }
+
+  /**
+   * Validate a single quote against the supported chain/asset registry and
+   * structural/time constraints. External provider data is treated as untrusted.
+   */
+  static validateQuote(
+    quote: RouteQuote,
+    registry: SupportedAssetRegistry,
+    now: number = Date.now(),
+  ): QuoteValidationResult {
+    const reasons: string[] = [];
+
+    if (!quote || typeof quote !== 'object') {
+      return { valid: false, reasons: ['malformed_quote'] };
+    }
+
+    if (!quote.id || !quote.provider) {
+      reasons.push('missing_identity');
+    }
+
+    if (quote.status !== 'success') {
+      reasons.push(`status_${quote.status ?? 'unknown'}`);
+    }
+
+    if (this.isStale(quote, { now })) {
+      reasons.push('stale_quote');
+    }
+
+    const fromChainEntry = registry?.chains?.[quote.fromChain];
+    const toChainEntry = registry?.chains?.[quote.toChain];
+    if (!fromChainEntry) reasons.push('unsupported_from_chain');
+    if (!toChainEntry) reasons.push('unsupported_to_chain');
+
+    const normalizedFromAsset = this.normalizeAssetIdentifier(quote.fromToken);
+    const normalizedToAsset = this.normalizeAssetIdentifier(quote.toToken);
+
+    if (fromChainEntry) {
+      const supported = fromChainEntry.assets.some(
+        (a) => this.normalizeAssetIdentifier(a.asset) === normalizedFromAsset,
+      );
+      if (!supported) reasons.push('unsupported_from_asset');
+    }
+    if (toChainEntry) {
+      const supported = toChainEntry.assets.some(
+        (a) => this.normalizeAssetIdentifier(a.asset) === normalizedToAsset,
+      );
+      if (!supported) reasons.push('unsupported_to_asset');
+    }
+
+    // Structural validation of amounts and fees.
+    const inputNum = parseFloat(quote.inputAmount);
+    const outputNum = parseFloat(quote.outputAmount);
+    if (!isFinite(inputNum) || inputNum <= 0) reasons.push('invalid_input_amount');
+    if (!isFinite(outputNum) || outputNum <= 0) reasons.push('invalid_output_amount');
+
+    if (!quote.gasFee || !isFinite(parseFloat(quote.gasFee.amount))) {
+      reasons.push('invalid_gas_fee');
+    }
+
+    if (quote.providerFee && !isFinite(parseFloat(quote.providerFee.amount))) {
+      reasons.push('invalid_provider_fee');
+    }
+
+    if (quote.minReceivedAmount !== undefined) {
+      const minNum = parseFloat(quote.minReceivedAmount);
+      if (!isFinite(minNum) || minNum < 0) reasons.push('invalid_min_received');
+      if (isFinite(minNum) && isFinite(outputNum) && minNum > outputNum) {
+        reasons.push('min_received_exceeds_output');
+      }
+    }
+
+    if (quote.availableLiquidity !== undefined) {
+      const liq = parseFloat(quote.availableLiquidity);
+      if (!isFinite(liq) || liq <= 0) reasons.push('low_liquidity');
+    }
+
+    return {
+      valid: reasons.length === 0,
+      reasons,
+      normalizedFromAsset,
+      normalizedToAsset,
+    };
+  }
+
+  /**
+   * Build a deterministic comparison snapshot preserving principal, fees, gas,
+   * and minimum received as separate fields.
+   */
+  static buildSnapshot(
+    quote: RouteQuote,
+    registry: SupportedAssetRegistry,
+    now: number = Date.now(),
+  ): QuoteComparisonSnapshot {
+    const validation = this.validateQuote(quote, registry, now);
+    const providerFee = quote.providerFee
+      ? this.normalizeAmount(quote.providerFee.amount, quote.providerFee.decimals).toString()
+      : '0';
+    const gasFee = this.normalizeAmount(quote.gasFee.amount, quote.gasFee.decimals).toString();
+    const minReceived =
+      quote.minReceivedAmount !== undefined
+        ? quote.minReceivedAmount
+        : quote.outputAmount;
+
+    return {
+      id: quote.id,
+      provider: quote.provider,
+      fromChain: quote.fromChain,
+      toChain: quote.toChain,
+      fromAsset: validation.normalizedFromAsset ?? this.normalizeAssetIdentifier(quote.fromToken),
+      toAsset: validation.normalizedToAsset ?? this.normalizeAssetIdentifier(quote.toToken),
+      principal: quote.inputAmount,
+      providerFee,
+      gasFee,
+      minReceived,
+      estimatedTimeSeconds: quote.estimatedTimeSeconds,
+      validUntil: typeof quote.validUntil === "string" ? Date.parse(quote.validUntil) : quote.validUntil,
+      status: quote.status,
+      valid: validation.valid,
+      reasons: validation.reasons,
+    };
   }
 
   /**
@@ -150,7 +342,7 @@ export class RouteSorter {
     const validUntil =
       typeof route.validUntil === 'number' ? route.validUntil : Date.parse(route.validUntil);
     if (isNaN(validUntil)) return true;
-    return now > validUntil;
+    return !Number.isFinite(validUntil) || now >= validUntil;
   }
 
   /**
@@ -182,8 +374,11 @@ export class RouteSorter {
   static sortRoutes(
     routes: RouteQuote[],
     criteria: SortCriteria = 'highest_output',
-    options: SortOptions = {}
+    registryOrOptions: SupportedAssetRegistry | SortOptions = {},
+    now: number = Date.now(),
   ): RouteQuote[] {
+    const registry = "chains" in registryOrOptions ? registryOrOptions : undefined;
+    const options: SortOptions = "chains" in registryOrOptions ? { now } : registryOrOptions;
     const validRoutes: RouteQuote[] = [];
     const invalidRoutes: RouteQuote[] = [];
 
@@ -195,7 +390,8 @@ export class RouteSorter {
         !this.hasEnforceableMinimumOutput(route) ||
         this.hasUnsupportedIntermediaryTokens(route, options) ||
         this.exceedsMaxPriceImpact(route, options) ||
-        this.isStale(route, options);
+        this.isStale(route, options) ||
+        (registry !== undefined && !this.validateQuote(route, registry, options.now ?? now).valid);
       if (isInvalid) {
         invalidRoutes.push(route);
       } else {

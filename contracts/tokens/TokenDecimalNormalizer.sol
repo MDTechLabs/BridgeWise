@@ -50,6 +50,15 @@ contract TokenDecimalNormalizer {
     struct ChainTokenConfig {
         uint8  decimals;
         bool   registered;
+        bool   isNative;
+    }
+
+    /// @notice Canonical asset kind for a registered token identifier.
+    enum AssetKind {
+        Unknown,
+        Native,
+        WrappedNative,
+        Erc20
     }
 
     // -----------------------------------------------------------------------
@@ -61,6 +70,12 @@ contract TokenDecimalNormalizer {
 
     /// @notice Packed mapping: configKey(chainId, tokenId) → ChainTokenConfig.
     mapping(bytes32 => ChainTokenConfig) private _configs;
+
+    /// @notice Canonical native-token identifier per chain (e.g. ETH, XLM).
+    mapping(uint32 => bytes32) private _nativeTokenIds;
+
+    /// @notice Canonical wrapped-native identifier per chain (e.g. WETH, wXLM).
+    mapping(uint32 => bytes32) private _wrappedNativeTokenIds;
 
     // -----------------------------------------------------------------------
     // Events
@@ -75,6 +90,14 @@ contract TokenDecimalNormalizer {
 
     /// @notice Emitted when ownership is transferred.
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+
+    /// @notice Emitted when the canonical native/wrapped-native identifiers for a
+    ///         chain are registered or updated.
+    event NativeAssetRegistered(
+        uint32 indexed chainId,
+        bytes32 nativeTokenId,
+        bytes32 wrappedNativeTokenId
+    );
 
     // -----------------------------------------------------------------------
     // Errors
@@ -99,6 +122,19 @@ contract TokenDecimalNormalizer {
 
     /// @notice `decimals` is out of the valid range [0, 38].
     error InvalidDecimals(uint8 decimals);
+
+    /// @notice A token identifier is zero or otherwise malformed.
+    error InvalidTokenId(bytes32 tokenId);
+
+    /// @notice The native and wrapped-native identifiers for a chain collide.
+    error NativeAssetCollision(uint32 chainId, bytes32 tokenId);
+
+    /// @notice The requested asset is not registered in the supported registry.
+    error UnsupportedAsset(uint32 chainId, bytes32 tokenId);
+
+    /// @notice The token identifier is not the canonical native or wrapped-native
+    ///         identifier registered for the chain.
+    error NonCanonicalNativeAsset(uint32 chainId, bytes32 tokenId);
 
     // -----------------------------------------------------------------------
     // Constructor
@@ -126,13 +162,47 @@ contract TokenDecimalNormalizer {
     ) external {
         if (msg.sender != owner) revert Unauthorized();
         if (decimals > 38) revert InvalidDecimals(decimals);
+        if (tokenId == bytes32(0)) revert InvalidTokenId(tokenId);
 
         _configs[_configKey(chainId, tokenId)] = ChainTokenConfig({
             decimals: decimals,
-            registered: true
+            registered: true,
+            isNative: _isNativeIdentifier(chainId, tokenId)
         });
 
         emit DecimalConfigRegistered(chainId, tokenId, decimals);
+    }
+
+    /// @notice Register the canonical native and wrapped-native identifiers for
+    ///         `chainId`. Both identifiers must be non-zero and distinct.
+    /// @dev    Existing decimal configs for these identifiers are re-tagged so
+    ///         that native/wrapped-native classification stays consistent.
+    function registerNativeAsset(
+        uint32 chainId,
+        bytes32 nativeTokenId,
+        bytes32 wrappedNativeTokenId
+    ) external {
+        if (msg.sender != owner) revert Unauthorized();
+        if (nativeTokenId == bytes32(0)) revert InvalidTokenId(nativeTokenId);
+        if (wrappedNativeTokenId == bytes32(0)) revert InvalidTokenId(wrappedNativeTokenId);
+        if (nativeTokenId == wrappedNativeTokenId) {
+            revert NativeAssetCollision(chainId, nativeTokenId);
+        }
+
+        _nativeTokenIds[chainId] = nativeTokenId;
+        _wrappedNativeTokenIds[chainId] = wrappedNativeTokenId;
+
+        bytes32 nativeKey = _configKey(chainId, nativeTokenId);
+        if (_configs[nativeKey].registered) {
+            _configs[nativeKey].isNative = true;
+        }
+
+        bytes32 wrappedKey = _configKey(chainId, wrappedNativeTokenId);
+        if (_configs[wrappedKey].registered) {
+            _configs[wrappedKey].isNative = false;
+        }
+
+        emit NativeAssetRegistered(chainId, nativeTokenId, wrappedNativeTokenId);
     }
 
     /// @notice Transfer ownership to `newOwner`.
@@ -158,6 +228,52 @@ contract TokenDecimalNormalizer {
     /// @notice Return `true` when a config is registered for the given pair.
     function hasDecimalConfig(uint32 chainId, bytes32 tokenId) external view returns (bool) {
         return _configs[_configKey(chainId, tokenId)].registered;
+    }
+
+    /// @notice Return the canonical native-token identifier for `chainId`
+    ///         (bytes32(0) when unset).
+    function nativeTokenId(uint32 chainId) external view returns (bytes32) {
+        return _nativeTokenIds[chainId];
+    }
+
+    /// @notice Return the canonical wrapped-native identifier for `chainId`
+    ///         (bytes32(0) when unset).
+    function wrappedNativeTokenId(uint32 chainId) external view returns (bytes32) {
+        return _wrappedNativeTokenIds[chainId];
+    }
+
+    /// @notice Classify a token identifier against the supported registry.
+    /// @dev    Returns `AssetKind.Unknown` for unregistered or malformed ids.
+    function assetKind(uint32 chainId, bytes32 tokenId) public view returns (AssetKind) {
+        if (tokenId == bytes32(0)) return AssetKind.Unknown;
+        if (!_configs[_configKey(chainId, tokenId)].registered) return AssetKind.Unknown;
+
+        bytes32 nativeId = _nativeTokenIds[chainId];
+        if (nativeId != bytes32(0) && tokenId == nativeId) return AssetKind.Native;
+
+        bytes32 wrappedId = _wrappedNativeTokenIds[chainId];
+        if (wrappedId != bytes32(0) && tokenId == wrappedId) return AssetKind.WrappedNative;
+
+        return AssetKind.Erc20;
+    }
+
+    /// @notice Validate that `tokenId` is a supported asset on `chainId` and
+    ///         return its registered decimal count.
+    /// @dev    Reverts with `InvalidTokenId` for zero ids, `UnsupportedAsset`
+    ///         when no config is registered, and `NonCanonicalNativeAsset` when
+    ///         the id claims to be native but does not match the canonical
+    ///         native identifier for the chain.
+    function validateAsset(uint32 chainId, bytes32 tokenId) external view returns (uint8 decimals) {
+        if (tokenId == bytes32(0)) revert InvalidTokenId(tokenId);
+
+        ChainTokenConfig storage cfg = _configs[_configKey(chainId, tokenId)];
+        if (!cfg.registered) revert UnsupportedAsset(chainId, tokenId);
+
+        if (cfg.isNative && tokenId != _nativeTokenIds[chainId]) {
+            revert NonCanonicalNativeAsset(chainId, tokenId);
+        }
+
+        return cfg.decimals;
     }
 
     // -----------------------------------------------------------------------
@@ -249,11 +365,20 @@ contract TokenDecimalNormalizer {
         uint32 dstChainId,
         bytes32 dstTokenId
     ) external view returns (uint256 normalized) {
+        if (srcTokenId == bytes32(0)) revert InvalidTokenId(srcTokenId);
+        if (dstTokenId == bytes32(0)) revert InvalidTokenId(dstTokenId);
+
         ChainTokenConfig storage srcCfg = _configs[_configKey(srcChainId, srcTokenId)];
         if (!srcCfg.registered) revert UnknownDecimalConfig(srcChainId, srcTokenId);
+        if (srcCfg.isNative && srcTokenId != _nativeTokenIds[srcChainId]) {
+            revert NonCanonicalNativeAsset(srcChainId, srcTokenId);
+        }
 
         ChainTokenConfig storage dstCfg = _configs[_configKey(dstChainId, dstTokenId)];
         if (!dstCfg.registered) revert UnknownDecimalConfig(dstChainId, dstTokenId);
+        if (dstCfg.isNative && dstTokenId != _nativeTokenIds[dstChainId]) {
+            revert NonCanonicalNativeAsset(dstChainId, dstTokenId);
+        }
 
         if (srcCfg.decimals == dstCfg.decimals) return amount;
         return normalize(amount, srcCfg.decimals, dstCfg.decimals);
@@ -265,5 +390,10 @@ contract TokenDecimalNormalizer {
 
     function _configKey(uint32 chainId, bytes32 tokenId) internal pure returns (bytes32) {
         return keccak256(abi.encodePacked(chainId, tokenId));
+    }
+
+    function _isNativeIdentifier(uint32 chainId, bytes32 tokenId) internal view returns (bool) {
+        bytes32 nativeId = _nativeTokenIds[chainId];
+        return nativeId != bytes32(0) && tokenId == nativeId;
     }
 }

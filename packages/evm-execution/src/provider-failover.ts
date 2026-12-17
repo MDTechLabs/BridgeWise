@@ -20,6 +20,8 @@ export interface FailoverConfig {
   probeTimeoutMs: number;
 }
 
+export type ProviderValidator = (node: { id: string; url: string }) => { valid: boolean };
+
 export type CircuitState = 'closed' | 'open' | 'half-open';
 
 export interface FailoverDecisionTelemetry {
@@ -68,7 +70,6 @@ export function sanitizeReason(reason: unknown): string {
     .trim();
   return scrubbed.slice(0, 160) || 'unknown';
 }
-=======
 
 export class EVMProviderFailoverManager {
   private nodes: ProviderNode[] = [];
@@ -83,6 +84,7 @@ export class EVMProviderFailoverManager {
     nodes: { id: string; url: string; weight?: number }[],
     config?: Partial<FailoverConfig>,
     telemetrySink?: TelemetrySink,
+    private readonly validator?: ProviderValidator,
   ) {
     this.config = {
       maxConsecutiveFailures: 3,
@@ -120,7 +122,8 @@ export class EVMProviderFailoverManager {
     if (node.consecutiveFailures < this.config.maxConsecutiveFailures) {
       return 'closed';
     }
-    if (this.probingNodes.has(node.id) || this.recoveredNodes.has(node.id)) {
+    if (this.probingNodes.has(node.id) ||
+        (node.lastFailureTime !== undefined && Date.now() - node.lastFailureTime >= this.config.cooldownPeriodMs)) {
       return 'half-open';
     }
     return 'open';
@@ -138,6 +141,7 @@ export class EVMProviderFailoverManager {
     const candidateCount = this.nodes.length;
 
     const availableNodes = this.nodes.filter((node) => {
+      if (!this.isNodeValid(node)) return false;
       if (node.consecutiveFailures >= this.config.maxConsecutiveFailures) {
         if (this.recoveredNodes.has(node.id)) {
           return true;
@@ -201,12 +205,12 @@ export class EVMProviderFailoverManager {
    */
   public async probeNode(nodeId: string): Promise<boolean> {
     const node = this.nodes.find((n) => n.id === nodeId);
-    if (!node) return false;
+    if (!node || !this.isNodeValid(node)) return false;
 
     if (node.consecutiveFailures < this.config.maxConsecutiveFailures) {
       return true;
     }
-    if (this.probingNodes.has(nodeId)) {
+    if (this.getCircuitState(node) !== "half-open" || this.probingNodes.has(nodeId)) {
       return false;
     }
 
@@ -284,6 +288,49 @@ export class EVMProviderFailoverManager {
       this.recordFailure(id, sanitizeReason(err));
       throw err;
     }
+  }
+
+  private isNodeValid(node: ProviderNode): boolean {
+    try {
+      return this.validator?.({ id: node.id, url: node.url }).valid ?? true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Tries bounded fallback for read-only RPC operations. */
+  public async executeReadWithFallback<T>(
+    operation: (provider: ethers.JsonRpcProvider) => Promise<T>,
+    budget: { totalTimeoutMs: number; maxAttempts: number },
+  ): Promise<{ nodeId: string; result: T }> {
+    if (!Number.isFinite(budget.totalTimeoutMs) || budget.totalTimeoutMs <= 0 ||
+        !Number.isSafeInteger(budget.maxAttempts) || budget.maxAttempts < 1) {
+      throw new Error('Invalid provider fallback budget');
+    }
+
+    const deadline = Date.now() + Math.min(budget.totalTimeoutMs, 60_000);
+    const candidates = this.nodes
+      .filter(node => this.getCircuitState(node) === 'closed' && this.isNodeValid(node))
+      .sort((a, b) => b.healthScore - a.healthScore || a.avgLatencyMs - b.avgLatencyMs)
+      .slice(0, budget.maxAttempts);
+    for (const node of candidates) {
+      const startedAt = Date.now();
+      const remaining = deadline - startedAt;
+      if (remaining <= 0) break;
+      if (this.getCircuitState(node) !== 'closed' || !this.isNodeValid(node)) continue;
+      try {
+        const result = await this.withTimeout(
+          operation(node.provider),
+          Math.min(this.config.requestTimeoutMs, remaining),
+          node.id,
+        );
+        this.recordSuccess(node.id, Date.now() - startedAt);
+        return { nodeId: node.id, result };
+      } catch (error) {
+        this.recordFailure(node.id, sanitizeReason(error));
+      }
+    }
+    throw new NoHealthyProviderError('No validated RPC provider completed the request within the fallback budget.');
   }
 
   private async withTimeout<T>(promise: Promise<T>, timeoutMs: number, nodeId: string): Promise<T> {

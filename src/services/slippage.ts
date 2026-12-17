@@ -25,6 +25,7 @@ export interface SlippageEstimate {
   quotedOutput: string; // quoted output amount from the provider
   minimumReceived: string; // minimum output amount the user will accept
   priceImpactPercentage: number; // price impact as a percentage (e.g., 1.25 for 1.25%)
+  amounts: RouteAmounts;
 }
 
 export interface PriceImpactPolicy {
@@ -62,6 +63,146 @@ export function parseAmount(value: string | undefined | null): bigint | null {
 }
 
 /**
+ * Canonical sentinel used by the supported asset registry to represent the
+ * chain's native token (e.g. ETH, BNB, MATIC). Wrapped-native tokens are
+ * represented by their real ERC-20 contract address.
+ */
+export const NATIVE_TOKEN_ADDRESS = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE';
+
+export interface SupportedAsset {
+  chainId: number;
+  /** Canonical address: NATIVE_TOKEN_ADDRESS for native, checksummed/0x address for ERC-20. */
+  address: string;
+  symbol: string;
+  decimals: number;
+  /** For wrapped-native assets, the canonical native sentinel address. */
+  isWrappedNative?: boolean;
+  wrappedNativeAddress?: string;
+}
+
+export interface SupportedAssetRegistry {
+  getAsset(chainId: number, address: string): SupportedAsset | undefined;
+  /** Returns the wrapped-native asset for a chain, if the chain has one. */
+  getWrappedNative?(chainId: number): SupportedAsset | undefined;
+}
+
+export interface RouteAmounts {
+  /** Principal amount sent by the user (input token, smallest unit). */
+  principal: string;
+  /** Bridge/protocol fees in input token smallest unit. */
+  fees: string;
+  /** Estimated gas cost in input token smallest unit (or native equivalent). */
+  gas: string;
+  /** Minimum amount the user will receive (output token smallest unit). */
+  minimumReceived: string;
+  /** Expected output before slippage (output token smallest unit). */
+  expectedOutput: string;
+}
+
+export class InvalidRouteError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidRouteError';
+  }
+}
+
+const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
+
+/**
+ * Normalize an asset identifier to its canonical registry form.
+ * - Native sentinel variants (empty string, 'native', 'ETH', etc.) map to NATIVE_TOKEN_ADDRESS.
+ * - Wrapped-native addresses are preserved as their ERC-20 contract address.
+ * - Malformed addresses throw InvalidRouteError.
+ */
+export function normalizeAssetIdentifier(
+  address: string,
+  registry?: SupportedAssetRegistry,
+  chainId?: number,
+): string {
+  if (typeof address !== 'string') {
+    throw new InvalidRouteError('Asset identifier must be a string');
+  }
+  const trimmed = address.trim();
+  const lower = trimmed.toLowerCase();
+
+  if (
+    trimmed === '' ||
+    lower === 'native' ||
+    lower === 'eth' ||
+    lower === 'bnb' ||
+    lower === 'matic' ||
+    lower === 'pol' ||
+    lower === NATIVE_TOKEN_ADDRESS.toLowerCase()
+  ) {
+    return NATIVE_TOKEN_ADDRESS;
+  }
+
+  if (!ADDRESS_PATTERN.test(trimmed)) {
+    throw new InvalidRouteError(`Malformed asset address: ${address}`);
+  }
+
+  // If a registry is provided, resolve wrapped-native aliases to canonical form.
+  if (registry && chainId !== undefined) {
+    const asset = registry.getAsset(chainId, trimmed);
+    if (asset) {
+      return asset.address;
+    }
+    const wrapped = registry.getWrappedNative?.(chainId);
+    if (wrapped && wrapped.address.toLowerCase() === lower) {
+      return wrapped.address;
+    }
+  }
+
+  return trimmed;
+}
+
+function parseRequiredAmount(value: string, field: string): bigint {
+  if (typeof value !== 'string' || !/^\d+$/.test(value.trim())) {
+    throw new InvalidRouteError(`Invalid ${field}: expected unsigned integer string`);
+  }
+  const parsed = BigInt(value.trim());
+  if (parsed < 0n) {
+    throw new InvalidRouteError(`Invalid ${field}: must be non-negative`);
+  }
+  return parsed;
+}
+
+function validateRouteAgainstRegistry(
+  route: Route,
+  registry: SupportedAssetRegistry,
+): { fromAsset: SupportedAsset; toAsset: SupportedAsset } {
+  if (!Number.isInteger(route.fromChainId) || route.fromChainId <= 0) {
+    throw new InvalidRouteError('Invalid fromChainId');
+  }
+  if (!Number.isInteger(route.toChainId) || route.toChainId <= 0) {
+    throw new InvalidRouteError('Invalid toChainId');
+  }
+
+  const fromAddress = normalizeAssetIdentifier(route.fromTokenAddress, registry, route.fromChainId);
+  const toAddress = normalizeAssetIdentifier(route.toTokenAddress, registry, route.toChainId);
+
+  const fromAsset = registry.getAsset(route.fromChainId, fromAddress);
+  if (!fromAsset) {
+    throw new InvalidRouteError(
+      `Unsupported input asset ${fromAddress} on chain ${route.fromChainId}`,
+    );
+  }
+  const toAsset = registry.getAsset(route.toChainId, toAddress);
+  if (!toAsset) {
+    throw new InvalidRouteError(
+      `Unsupported output asset ${toAddress} on chain ${route.toChainId}`,
+    );
+  }
+  if (!Number.isInteger(fromAsset.decimals) || fromAsset.decimals < 0 || fromAsset.decimals > 36) {
+    throw new InvalidRouteError(`Invalid decimals for input asset ${fromAsset.symbol}`);
+  }
+  if (!Number.isInteger(toAsset.decimals) || toAsset.decimals < 0 || toAsset.decimals > 36) {
+    throw new InvalidRouteError(`Invalid decimals for output asset ${toAsset.symbol}`);
+  }
+  return { fromAsset, toAsset };
+}
+
+/**
  * Compute price impact (in bps) from the expected output at the reference price
  * and the quoted output. Returns null when inputs are invalid or expected output is zero.
  */
@@ -84,7 +225,12 @@ export function calculatePriceImpactBps(
  * Throws when required quote data is missing or malformed so callers never act on
  * placeholder estimates.
  */
-export function calculateSlippage(route: Route, now: number = Date.now()): SlippageEstimate {
+export function calculateSlippage(
+  route: Route,
+  registryOrNow: SupportedAssetRegistry | number = Date.now(),
+  options?: { fees?: string; gas?: string },
+): SlippageEstimate {
+  const now = typeof registryOrNow === 'number' ? registryOrNow : Date.now();
   if (!route || typeof route !== 'object') {
     throw new Error('Invalid route: route must be an object');
   }
@@ -105,6 +251,10 @@ export function calculateSlippage(route: Route, now: number = Date.now()): Slipp
     route.toTokenAddress.trim() === ''
   ) {
     throw new Error('Invalid route: token addresses must be non-empty strings');
+  }
+
+  if (typeof registryOrNow !== 'number') {
+    validateRouteAgainstRegistry(route, registryOrNow);
   }
 
   if (route.validUntil !== undefined) {
@@ -167,6 +317,14 @@ export function calculateSlippage(route: Route, now: number = Date.now()): Slipp
     quotedOutput: quotedOutput.toString(),
     minimumReceived: effectiveMinimum.toString(),
     priceImpactPercentage,
+    amounts: {
+      principal: amountIn.toString(),
+      fees: options?.fees === undefined ? '0' : parseRequiredAmount(options.fees, 'fees').toString(),
+      gas: options?.gas === undefined ? '0' : parseRequiredAmount(options.gas, 'gas').toString(),
+      minimumReceived: effectiveMinimum.toString(),
+      expectedOutput: expectedOutput.toString(),
+    },
+
   };
 }
 

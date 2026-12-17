@@ -60,6 +60,16 @@ export interface BridgeRoute {
   requiresApproval?: boolean;
   confidence?: number; // 0-1, how confident we are in this estimate
   networkMetrics?: StellarNetworkMetrics;
+  /** Optional multi-hop path; when present every hop is validated. */
+  hops?: BridgeRouteHop[];
+  /** ISO timestamp after which the quote must not be used. */
+  quoteExpiresAt?: string;
+  /** Whether this route was produced by a fallback provider path. */
+  isFallback?: boolean;
+  /** Whether the fallback path was validated against the registry. */
+  fallbackValidated?: boolean;
+  /** Available liquidity for the route in the input asset's base units. */
+  availableLiquidity?: string;
   /** ISO timestamp or epoch ms after which the quote is no longer valid. */
   expiresAt?: string | number;
   /** ISO timestamp or epoch ms when the quote was produced. */
@@ -80,6 +90,47 @@ export interface BridgeRoute {
   minimumOutputAmount?: string;
   /** Slippage tolerance in basis points. */
   slippageBps?: number;
+}
+
+export interface BridgeRouteHop {
+  fromChain: string;
+  toChain: string;
+  fromToken: string;
+  toToken: string;
+  /** Optional contract target for this hop. */
+  target?: string;
+  /** Optional provider identifier for this hop. */
+  provider?: string;
+  /** Optional liquidity available for this hop. */
+  availableLiquidity?: string;
+}
+
+export interface SupportedAsset {
+  chain: string;
+  /** Canonical symbol, e.g. "XLM" or "USDC". */
+  symbol: string;
+  /** Optional contract/issuer address for the asset. */
+  address?: string;
+  /** Whether this asset is the chain's native token. */
+  isNative?: boolean;
+  /** Canonical wrapped-native symbol, if this asset wraps the native token. */
+  wrappedNativeOf?: string;
+  /** Minimum liquidity required to consider a route viable. */
+  minLiquidity?: string;
+}
+
+export interface SupportedAssetRegistry {
+  isChainSupported(chain: string): boolean;
+  getAsset(chain: string, token: string): SupportedAsset | undefined;
+  normalizeToken(chain: string, token: string): string | undefined;
+}
+
+export interface RouteValidationResult {
+  valid: boolean;
+  reasons: string[];
+  normalizedFromToken?: string;
+  normalizedToToken?: string;
+  normalizedHops?: BridgeRouteHop[];
 }
 
 export type ProviderCircuitState = 'closed' | 'open' | 'half-open';
@@ -201,7 +252,165 @@ export class RouteRanker {
   private providerHealth: Map<string, ProviderHealth> = new Map();
   private telemetrySink?: RouteTelemetrySink;
 
+  private registry?: SupportedAssetRegistry;
+
   private constructor() {}
+
+  configure(options: { registry: SupportedAssetRegistry }): void {
+    this.registry = options.registry;
+  }
+
+  /**
+   * Validate a route and every hop against the supported chain/asset registry.
+   * Rejects stale quotes, malformed provider responses, low-liquidity routes,
+   * and unvalidated fallback routes.
+   */
+  validateRoute(route: BridgeRoute): RouteValidationResult {
+    const reasons: string[] = [];
+
+    if (!route || typeof route !== 'object') {
+      return { valid: false, reasons: ['malformed_route'] };
+    }
+
+    if (!route.id || typeof route.id !== 'string') {
+      reasons.push('missing_route_id');
+    }
+    if (!route.provider || typeof route.provider !== 'string') {
+      reasons.push('missing_provider');
+    }
+    if (!this.isPositiveAmount(route.amount)) {
+      reasons.push('malformed_amount');
+    }
+    if (!route.fee || !this.isNonNegativeAmount(route.fee.amount)) {
+      reasons.push('malformed_fee');
+    }
+    if (typeof route.estimatedTime !== 'number' || !Number.isFinite(route.estimatedTime) || route.estimatedTime < 0) {
+      reasons.push('malformed_estimated_time');
+    }
+    if (typeof route.successRate !== 'number' || !Number.isFinite(route.successRate) || route.successRate < 0 || route.successRate > 1) {
+      reasons.push('malformed_success_rate');
+    }
+
+    // Stale quote check.
+    if (route.quoteExpiresAt !== undefined) {
+      const expiresAt = Date.parse(route.quoteExpiresAt);
+      if (!Number.isFinite(expiresAt)) {
+        reasons.push('malformed_quote_expiry');
+      } else if (expiresAt <= Date.now()) {
+        reasons.push('stale_quote');
+      }
+    }
+
+    // Unvalidated fallback routes must not be silently selected.
+    if (route.isFallback && !route.fallbackValidated) {
+      reasons.push('unvalidated_fallback');
+    }
+
+    // Low liquidity check on the route itself.
+    if (route.availableLiquidity !== undefined) {
+      if (!this.isNonNegativeAmount(route.availableLiquidity)) {
+        reasons.push('malformed_liquidity');
+      } else if (this.compareAmounts(route.availableLiquidity, route.amount) < 0) {
+        reasons.push('insufficient_liquidity');
+      }
+    }
+
+    // Registry validation for endpoints.
+    let normalizedFromToken = route.fromToken;
+    let normalizedToToken = route.toToken;
+    if (this.registry) {
+      if (!this.registry.isChainSupported(route.fromChain)) {
+        reasons.push(`unsupported_from_chain:${route.fromChain}`);
+      }
+      if (!this.registry.isChainSupported(route.toChain)) {
+        reasons.push(`unsupported_to_chain:${route.toChain}`);
+      }
+      const fromAsset = this.registry.getAsset(route.fromChain, route.fromToken);
+      if (!fromAsset) {
+        reasons.push(`unsupported_from_asset:${route.fromChain}:${route.fromToken}`);
+      } else {
+        normalizedFromToken = this.registry.normalizeToken(route.fromChain, route.fromToken) ?? fromAsset.symbol;
+      }
+      const toAsset = this.registry.getAsset(route.toChain, route.toToken);
+      if (!toAsset) {
+        reasons.push(`unsupported_to_asset:${route.toChain}:${route.toToken}`);
+      } else {
+        normalizedToToken = this.registry.normalizeToken(route.toChain, route.toToken) ?? toAsset.symbol;
+      }
+    }
+
+    // Validate every hop when present.
+    const normalizedHops: BridgeRouteHop[] = [];
+    if (route.hops !== undefined && !Array.isArray(route.hops)) {
+      reasons.push("malformed_hops");
+    }
+    if (Array.isArray(route.hops) && route.hops.length > 0) {
+      route.hops.forEach((hop, idx) => {
+        if (!hop || typeof hop !== 'object') {
+          reasons.push(`malformed_hop:${idx}`);
+          return;
+        }
+        if (this.registry) {
+          if (!this.registry.isChainSupported(hop.fromChain)) {
+            reasons.push(`unsupported_hop_from_chain:${idx}:${hop.fromChain}`);
+          }
+          if (!this.registry.isChainSupported(hop.toChain)) {
+            reasons.push(`unsupported_hop_to_chain:${idx}:${hop.toChain}`);
+          }
+          const hopFrom = this.registry.getAsset(hop.fromChain, hop.fromToken);
+          if (!hopFrom) {
+            reasons.push(`unsupported_hop_from_asset:${idx}:${hop.fromChain}:${hop.fromToken}`);
+          }
+          const hopTo = this.registry.getAsset(hop.toChain, hop.toToken);
+          if (!hopTo) {
+            reasons.push(`unsupported_hop_to_asset:${idx}:${hop.toChain}:${hop.toToken}`);
+          }
+        }
+        if (hop.availableLiquidity !== undefined) {
+          if (!this.isNonNegativeAmount(hop.availableLiquidity)) {
+            reasons.push(`malformed_hop_liquidity:${idx}`);
+          } else if (this.compareAmounts(hop.availableLiquidity, route.amount) < 0) {
+            reasons.push(`insufficient_hop_liquidity:${idx}`);
+          }
+        }
+        normalizedHops.push({
+          ...hop,
+          fromToken: this.registry?.normalizeToken(hop.fromChain, hop.fromToken) ?? hop.fromToken,
+          toToken: this.registry?.normalizeToken(hop.toChain, hop.toToken) ?? hop.toToken,
+        });
+      });
+    }
+
+    return {
+      valid: reasons.length === 0,
+      reasons,
+      normalizedFromToken,
+      normalizedToToken,
+      normalizedHops: normalizedHops.length > 0 ? normalizedHops : undefined,
+    };
+  }
+
+  private isPositiveAmount(value: unknown): boolean {
+    if (typeof value !== 'string' || value.trim() === '') return false;
+    const num = Number(value);
+    return Number.isFinite(num) && num > 0;
+  }
+
+  private isNonNegativeAmount(value: unknown): boolean {
+    if (typeof value !== 'string' || value.trim() === '') return false;
+    const num = Number(value);
+    return Number.isFinite(num) && num >= 0;
+  }
+
+  private compareAmounts(a: string, b: string): number {
+    const numA = Number(a);
+    const numB = Number(b);
+    if (!Number.isFinite(numA) || !Number.isFinite(numB)) return -1;
+    if (numA === numB) return 0;
+    return numA > numB ? 1 : -1;
+  }
+
+
 
   static getInstance(): RouteRanker {
     if (!RouteRanker.instance) {

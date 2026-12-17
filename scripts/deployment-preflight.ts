@@ -1,9 +1,27 @@
+export interface SupportedAssetRegistryEntry {
+  chainId: number;
+  symbol: string;
+  address: string;
+  decimals: number;
+  isNative?: boolean;
+  wrappedNativeAddress?: string;
+}
+
+export interface SupportedAssetRegistryReader {
+  getSupportedAssets(chainId: number): SupportedAssetRegistryEntry[];
+}
+
 export interface DeploymentPreflightPlan {
   chainId: number;
   deployerAddress: string;
   expectedNonce: number;
   minimumBalanceWei: string;
   requiredContracts: Array<{ name: string; address: string }>;
+  requiredAssets?: Array<{
+    symbol: string;
+    address: string;
+    wrappedNativeAddress?: string;
+  }>;
 }
 
 export interface DeploymentPreflightProvider {
@@ -37,6 +55,7 @@ export async function runDeploymentPreflight(
     provider: DeploymentPreflightProvider;
     allowlist: ContractAddressApprovalReader;
     configuredDeployerAddress: string;
+    assetRegistry?: SupportedAssetRegistryReader;
     now?: () => number;
   },
 ): Promise<DeploymentPreflightReport> {
@@ -118,6 +137,117 @@ export async function runDeploymentPreflight(
     );
   }
 
+  const requiredAssets = plan.requiredAssets ?? [];
+  if (requiredAssets.length > 0) {
+    if (!context.assetRegistry) {
+      addCheck(
+        'asset-registry',
+        false,
+        'No supported asset registry reader is configured for asset validation',
+      );
+    } else {
+      let registryEntries: SupportedAssetRegistryEntry[] | undefined;
+      try {
+        registryEntries = context.assetRegistry.getSupportedAssets(
+          plan.chainId,
+        );
+      } catch {
+        registryEntries = undefined;
+      }
+
+      if (!Array.isArray(registryEntries)) {
+        addCheck(
+          'asset-registry',
+          false,
+          `Unable to load supported asset registry for chain ${plan.chainId}`,
+        );
+      } else {
+        const bySymbol = new Map<string, SupportedAssetRegistryEntry>();
+        const byAddress = new Map<string, SupportedAssetRegistryEntry>();
+        for (const entry of registryEntries) {
+          if (
+            !entry ||
+            entry.chainId !== plan.chainId ||
+            typeof entry.symbol !== 'string' ||
+            typeof entry.address !== 'string' ||
+            !Number.isSafeInteger(entry.decimals) ||
+            entry.decimals < 0
+          ) {
+            continue;
+          }
+          let normalizedAddress: string;
+          try {
+            normalizedAddress = normalizeEvmAddress(
+              entry.address,
+              'assetRegistry.address',
+            );
+          } catch {
+            continue;
+          }
+          const symbolKey = entry.symbol.toUpperCase();
+          if (!bySymbol.has(symbolKey)) {
+            bySymbol.set(symbolKey, {
+              ...entry,
+              address: normalizedAddress,
+            });
+          }
+          if (!byAddress.has(normalizedAddress)) {
+            byAddress.set(normalizedAddress, {
+              ...entry,
+              address: normalizedAddress,
+            });
+          }
+        }
+
+        for (const asset of requiredAssets) {
+          const symbolKey = asset.symbol.toUpperCase();
+          const normalizedAddress = normalizeEvmAddress(
+            asset.address,
+            `requiredAssets.${asset.symbol}`,
+          );
+          const registryEntry =
+            bySymbol.get(symbolKey) ?? byAddress.get(normalizedAddress);
+          const matchesRegistry =
+            !!registryEntry &&
+            registryEntry.address === normalizedAddress &&
+            registryEntry.symbol.toUpperCase() === symbolKey;
+          addCheck(
+            `asset-registry:${asset.symbol}`,
+            matchesRegistry,
+            matchesRegistry
+              ? `${asset.symbol} matches the supported asset registry on chain ${plan.chainId}`
+              : `${asset.symbol} is not a supported asset on chain ${plan.chainId}`,
+          );
+
+          if (asset.wrappedNativeAddress !== undefined) {
+            const normalizedWrapped = normalizeEvmAddress(
+              asset.wrappedNativeAddress,
+              `requiredAssets.${asset.symbol}.wrappedNativeAddress`,
+            );
+            const registryWrapped =
+              registryEntry?.wrappedNativeAddress !== undefined
+                ? normalizeEvmAddress(
+                    registryEntry.wrappedNativeAddress,
+                    'assetRegistry.wrappedNativeAddress',
+                  )
+                : undefined;
+            const wrappedMatches =
+              !!registryEntry &&
+              registryWrapped === normalizedWrapped &&
+              normalizedWrapped !== normalizedAddress;
+            addCheck(
+              `wrapped-native:${asset.symbol}`,
+              wrappedMatches,
+              wrappedMatches
+                ? `${asset.symbol} wrapped-native identifier matches the supported asset registry`
+                : `${asset.symbol} wrapped-native identifier does not match the supported asset registry`,
+            );
+          }
+        }
+      }
+    }
+  }
+
   for (const contract of plan.requiredContracts) {
     const address = normalizeEvmAddress(
       contract.address,
@@ -189,6 +319,39 @@ export function validatePlan(value: unknown): DeploymentPreflightPlan {
   }
   if (!Array.isArray(plan.requiredContracts)) {
     throw new TypeError('requiredContracts must be an array');
+  }
+  if (plan.requiredAssets !== undefined && !Array.isArray(plan.requiredAssets)) {
+    throw new TypeError('requiredAssets must be an array when provided');
+  }
+  const assetSymbols = new Set<string>();
+  for (const asset of plan.requiredAssets ?? []) {
+    if (
+      !asset ||
+      typeof asset.symbol !== 'string' ||
+      !/^[A-Za-z][A-Za-z0-9._-]{0,31}$/.test(asset.symbol)
+    ) {
+      throw new TypeError('Each required asset must have a valid symbol');
+    }
+    const symbolKey = asset.symbol.toUpperCase();
+    if (assetSymbols.has(symbolKey)) {
+      throw new TypeError(`Duplicate required asset symbol: ${asset.symbol}`);
+    }
+    assetSymbols.add(symbolKey);
+    const normalizedAddress = normalizeEvmAddress(
+      asset.address,
+      `requiredAssets.${asset.symbol}`,
+    );
+    if (asset.wrappedNativeAddress !== undefined) {
+      const normalizedWrapped = normalizeEvmAddress(
+        asset.wrappedNativeAddress,
+        `requiredAssets.${asset.symbol}.wrappedNativeAddress`,
+      );
+      if (normalizedWrapped === normalizedAddress) {
+        throw new TypeError(
+          `requiredAssets.${asset.symbol} wrappedNativeAddress must differ from address`,
+        );
+      }
+    }
   }
 
   const names = new Set<string>();

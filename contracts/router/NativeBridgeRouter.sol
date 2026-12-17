@@ -18,6 +18,13 @@ interface IBridgeVault {
     ) external;
 }
 
+/// @title IAssetRegistry Minimal interface for the supported asset/chain registry.
+interface IAssetRegistry {
+    function isSupportedChain(uint32 chainId) external view returns (bool);
+    function isSupportedAsset(uint32 chainId, address asset) external view returns (bool);
+    function wrappedNative(uint32 chainId) external view returns (address);
+}
+
 /// @title NativeBridgeRouter
 /// @notice Accepts native gas tokens ($ETH, $XLM), auto-wraps them to
 ///         ERC-20/WETH, and dispatches cross-chain lock events in a single
@@ -33,13 +40,26 @@ contract NativeBridgeRouter {
 
     IWETH public immutable weth;
     IBridgeVault public immutable vault;
+    IAssetRegistry public immutable registry;
+    uint32 public immutable localChainId;
 
     error InsufficientBalance();
     error RefundFailed();
+    error UnsupportedChain(uint32 chainId);
+    error UnsupportedAsset(address asset);
+    error InvalidWrappedNative(address expected, address actual);
+    error InvalidRecipient();
+    error InvalidRegistry();
+    error WrapFailed();
 
-    constructor(address _weth, address _vault) {
+    constructor(address _weth, address _vault, address _registry, uint32 _localChainId) {
+        if (_weth == address(0) || _vault == address(0) || _registry == address(0)) {
+            revert InvalidRegistry();
+        }
         weth = IWETH(_weth);
         vault = IBridgeVault(_vault);
+        registry = IAssetRegistry(_registry);
+        localChainId = _localChainId;
     }
 
     /// @notice Receive native ETH (e.g. from a plain transfer).
@@ -54,14 +74,41 @@ contract NativeBridgeRouter {
     ) external payable {
         uint256 value = msg.value;
         require(value > 0, "NativeBridgeRouter: zero value");
+        if (recipient == bytes32(0)) revert InvalidRecipient();
+
+        // Validate the hop against the supported chain/asset registry.
+        if (!registry.isSupportedChain(destinationChainId)) {
+            revert UnsupportedChain(destinationChainId);
+        }
+        if (!registry.isSupportedChain(localChainId)) {
+            revert UnsupportedChain(localChainId);
+        }
+
+        // Normalize native -> wrapped-native identifiers for both ends of the hop.
+        address localWrapped = registry.wrappedNative(localChainId);
+        if (localWrapped != address(weth)) {
+            revert InvalidWrappedNative(address(weth), localWrapped);
+        }
+        address destWrapped = registry.wrappedNative(destinationChainId);
+        if (destWrapped == address(0)) {
+            revert UnsupportedAsset(destWrapped);
+        }
+        if (!registry.isSupportedAsset(localChainId, address(weth))) {
+            revert UnsupportedAsset(address(weth));
+        }
+        if (!registry.isSupportedAsset(destinationChainId, destWrapped)) {
+            revert UnsupportedAsset(destWrapped);
+        }
 
         // Wrap native → WETH
         weth.deposit{value: value}();
 
         // Approve the vault to pull WETH
-        weth.approve(address(vault), value);
+        if (!weth.approve(address(vault), value)) {
+            revert WrapFailed();
+        }
 
-        // Lock in the bridge vault
+        // Lock in the bridge vault using the normalized wrapped-native asset.
         vault.lock(destinationChainId, address(weth), value, recipient);
 
         emit NativeBridged(destinationChainId, msg.sender, value, recipient);

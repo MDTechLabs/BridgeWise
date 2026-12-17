@@ -32,7 +32,8 @@ export { isQuoteValid, isRegistryValid, isQuoteUsable } from "./types";
 export type { SupportedAssetRegistry, RejectionDiagnostic, PathFinderHooks } from "./path-finder";
 
 export { parseCorpusFile, assertCorpusConsistent, CorpusValidationError, CORPUS_LIMITS } from "./regression/corpus-validator";
-export { runConformanceSuite, formatConformanceReport, BUILT_IN_CASES } from "./conformance/runner";
+export { runConformanceSuite, formatConformanceReport } from "./conformance/runner";
+export { BUILT_IN_CASES } from "./conformance/cases";
 export type {
   RouteProvider,
   ProviderHealthResult,
@@ -63,3 +64,8 @@ export type {
   RegressionRequest,
   RunnerOptions,
 } from "./regression/types";
+
+export { normalizeAssetId, isNativeSentinel, isWrappedNativeAddress, requiresWrapUnwrap, NATIVE_SENTINEL } from "./types";
+export type { CanonicalAssetId, AssetKind } from "./types";
+export { normalizeNodeId, validateHop } from "./path-finder";
+export type { AssetRegistry, SupportedChain, SupportedAsset, HopValidationIssue } from "./path-finder";

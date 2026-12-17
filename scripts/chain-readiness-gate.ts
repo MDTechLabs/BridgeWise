@@ -16,6 +16,38 @@ export const MAX_READINESS_CHAINS = 8;
 export const MAX_READINESS_OBSERVERS = 32;
 export const MAX_READINESS_OBSERVATIONS = 4096;
 export const MAX_IN_FLIGHT_MESSAGES = 100_000;
+export const MAX_SUPPORTED_ASSETS_PER_CHAIN = 64;
+export const MAX_PROVIDER_TIMEOUT_MS = 30_000;
+export const MIN_PROVIDER_TIMEOUT_MS = 100;
+export const MAX_PROVIDER_FALLBACKS = 3;
+
+/**
+ * Canonical asset identifier kinds. Native tokens and their wrapped-native
+ * counterparts are distinct registry entries but share a canonical symbol so
+ * that route hops can be normalized and compared without ambiguity.
+ */
+export type AssetKind = 'native' | 'wrapped-native' | 'token';
+
+export interface SupportedAssetEntry {
+  /** Canonical asset id, e.g. `evm:1:native`, `evm:1:0xabc...`. */
+  readonly assetId: string;
+  readonly chainId: string;
+  readonly kind: AssetKind;
+  /** Canonical uppercase symbol used for normalization (e.g. `ETH`, `WETH`). */
+  readonly symbol: string;
+  readonly decimals: number;
+  /** For wrapped-native entries, the canonical native asset id it wraps. */
+  readonly wrappedNativeOf?: string;
+}
+
+export interface ProviderTimeoutPolicy {
+  /** Hard upper bound for a single provider quote request, in milliseconds. */
+  readonly timeoutMs: number;
+  /** Maximum number of fallback providers that may be consulted. */
+  readonly maxFallbacks: number;
+  /** Whether a timed-out provider may be retried once. */
+  readonly allowRetry: boolean;
+}
 
 export const READINESS_INVARIANTS = [
   'R-1',
@@ -53,6 +85,10 @@ export interface ReadinessPlan {
   readonly chains: readonly ChainReadinessProfile[];
   readonly observers: readonly string[];
   readonly operators: readonly string[];
+  /** Supported asset registry; every route hop must resolve against it. */
+  readonly supportedAssets: readonly SupportedAssetEntry[];
+  /** Bounded provider timeout/fallback policy for quote providers. */
+  readonly providerTimeout: ProviderTimeoutPolicy;
 }
 
 export interface ReadinessObservation {
@@ -79,6 +115,8 @@ export interface ChainReadinessReport {
   readonly restartEpoch: number;
   readonly ready: boolean;
   readonly checks: readonly ReadinessCheck[];
+  /** Canonical asset ids registered for this chain. */
+  readonly supportedAssetIds: readonly string[];
 }
 
 export interface ReadinessReport {
@@ -215,6 +253,8 @@ export function validateReadinessPlan(value: unknown): ReadinessPlan {
       );
     }
   }
+  const supportedAssets = validateSupportedAssets(value.supportedAssets, chainIds);
+  const providerTimeout = validateProviderTimeoutPolicy(value.providerTimeout);
   return {
     schemaVersion: READINESS_SCHEMA_VERSION,
     parameterSetVersion: READINESS_PARAMETER_SET,
@@ -222,7 +262,126 @@ export function validateReadinessPlan(value: unknown): ReadinessPlan {
     chains,
     observers,
     operators,
+    supportedAssets,
+    providerTimeout,
   };
+}
+
+const ASSET_ID_PATTERN =
+  /^(evm:[1-9][0-9]*:(native|0x[0-9a-f]{40})|soroban:[a-z0-9-]+:(native|[A-Z0-9]{1,12}))$/;
+const SYMBOL_PATTERN = /^[A-Z][A-Z0-9]{0,11}$/;
+
+function validateSupportedAssets(
+  value: unknown,
+  chainIds: ReadonlySet<string>,
+): SupportedAssetEntry[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new ReadinessError('invalid-assets', 'supportedAssets required');
+  }
+  const seen = new Set<string>();
+  const perChain = new Map<string, number>();
+  const entries = value.map((raw, index) => {
+    if (!isObject(raw))
+      throw new ReadinessError('invalid-assets', `supportedAssets[${index}]`);
+    const assetId = assertId(
+      raw.assetId,
+      `supportedAssets[${index}].assetId`,
+      ASSET_ID_PATTERN,
+    );
+    if (seen.has(assetId)) throw new ReadinessError('duplicate-asset');
+    seen.add(assetId);
+    const chainId = assertId(
+      raw.chainId,
+      `supportedAssets[${index}].chainId`,
+      /^(evm:[1-9][0-9]*|soroban:[a-z0-9-]+)$/,
+    );
+    if (!chainIds.has(chainId)) {
+      throw new ReadinessError('unsupported-chain', `asset ${assetId}`);
+    }
+    if (!assetId.startsWith(`${chainId}:`)) {
+      throw new ReadinessError('invalid-assets', `asset ${assetId} chain mismatch`);
+    }
+    const count = (perChain.get(chainId) ?? 0) + 1;
+    if (count > MAX_SUPPORTED_ASSETS_PER_CHAIN) {
+      throw new ReadinessError('invalid-assets', 'too many assets for chain');
+    }
+    perChain.set(chainId, count);
+    const kind = raw.kind;
+    if (kind !== 'native' && kind !== 'wrapped-native' && kind !== 'token') {
+      throw new ReadinessError('invalid-assets', `asset ${assetId} kind`);
+    }
+    const symbol = assertId(
+      raw.symbol,
+      `supportedAssets[${index}].symbol`,
+      SYMBOL_PATTERN,
+    );
+    const decimals = assertBound(
+      raw.decimals,
+      `supportedAssets[${index}].decimals`,
+      0,
+      36,
+    );
+    const isNativeId = assetId.endsWith(':native');
+    if (kind === 'native' && !isNativeId) {
+      throw new ReadinessError('invalid-assets', `native asset ${assetId}`);
+    }
+    if (kind === 'wrapped-native' && isNativeId) {
+      throw new ReadinessError('invalid-assets', `wrapped-native ${assetId}`);
+    }
+    let wrappedNativeOf: string | undefined;
+    if (kind === 'wrapped-native') {
+      wrappedNativeOf = assertId(
+        raw.wrappedNativeOf,
+        `supportedAssets[${index}].wrappedNativeOf`,
+        ASSET_ID_PATTERN,
+      );
+      if (!wrappedNativeOf.startsWith(`${chainId}:`) || !wrappedNativeOf.endsWith(':native')) {
+        throw new ReadinessError('invalid-assets', `wrapped-native ${assetId} parent`);
+      }
+    } else if (raw.wrappedNativeOf !== undefined) {
+      throw new ReadinessError('invalid-assets', `unexpected wrappedNativeOf on ${assetId}`);
+    }
+    return {
+      assetId,
+      chainId,
+      kind,
+      symbol,
+      decimals,
+      ...(wrappedNativeOf ? { wrappedNativeOf } : {}),
+    } satisfies SupportedAssetEntry;
+  });
+  // Every wrapped-native entry must reference a registered native asset.
+  for (const entry of entries) {
+    if (entry.kind === 'wrapped-native' && !seen.has(entry.wrappedNativeOf!)) {
+      throw new ReadinessError(
+        'invalid-assets',
+        `wrapped-native ${entry.assetId} references unregistered native asset`,
+      );
+    }
+  }
+  return entries;
+}
+
+function validateProviderTimeoutPolicy(value: unknown): ProviderTimeoutPolicy {
+  if (!isObject(value)) {
+    throw new ReadinessError('invalid-plan', 'providerTimeout required');
+  }
+  const timeoutMs = assertBound(
+    value.timeoutMs,
+    'providerTimeout.timeoutMs',
+    MIN_PROVIDER_TIMEOUT_MS,
+    MAX_PROVIDER_TIMEOUT_MS,
+  );
+  const maxFallbacks = assertBound(
+    value.maxFallbacks,
+    'providerTimeout.maxFallbacks',
+    0,
+    MAX_PROVIDER_FALLBACKS,
+  );
+  if (typeof value.allowRetry !== 'boolean') {
+    throw new ReadinessError('invalid-plan', 'providerTimeout.allowRetry');
+  }
+  return { timeoutMs, maxFallbacks, allowRetry: value.allowRetry };
 }
 
 function assertIdList(value: unknown, field: string, max: number): string[] {
@@ -306,6 +465,8 @@ export class ProductionReadinessGate {
   private readonly epochs = new Map<string, number>();
   private readonly accepted = new Map<string, ReadinessObservation>();
   private readonly seen = new Set<string>();
+  private readonly assets = new Map<string, SupportedAssetEntry>();
+  private readonly assetsByChain = new Map<string, SupportedAssetEntry[]>();
   private currentTime: number;
 
   constructor(planInput: unknown, options: { now?: number } = {}) {
@@ -316,6 +477,12 @@ export class ProductionReadinessGate {
       this.profiles.set(profile.chainId, profile);
       this.lifecycles.set(profile.chainId, 'active');
       this.epochs.set(profile.chainId, profile.restartEpoch);
+    }
+    for (const asset of this.plan.supportedAssets) {
+      this.assets.set(asset.assetId, asset);
+      const list = this.assetsByChain.get(asset.chainId) ?? [];
+      list.push(asset);
+      this.assetsByChain.set(asset.chainId, list);
     }
     const now = options.now ?? 0;
     if (!Number.isSafeInteger(now) || now < 0)
@@ -352,6 +519,105 @@ export class ProductionReadinessGate {
     }
     this.seen.add(key);
     this.accepted.set(key, observation);
+  }
+
+  /**
+   * Resolves a raw asset identifier (native or wrapped-native) to its canonical
+   * registry entry. Unknown or malformed identifiers fail closed.
+   */
+  resolveAsset(chainId: string, assetId: string): SupportedAssetEntry {
+    this.assertChain(chainId);
+    const entry = this.assets.get(assetId);
+    if (!entry || entry.chainId !== chainId) {
+      throw new ReadinessError('unsupported-asset', `${chainId}:${assetId}`);
+    }
+    return entry;
+  }
+
+  /**
+   * Normalizes a native/wrapped-native pair for a chain. Returns the canonical
+   * native asset id and, when registered, the wrapped-native asset id.
+   */
+  normalizeNativePair(chainId: string): {
+    native: SupportedAssetEntry;
+    wrappedNative?: SupportedAssetEntry;
+  } {
+    this.assertChain(chainId);
+    const chainAssets = this.assetsByChain.get(chainId) ?? [];
+    const native = chainAssets.find((a) => a.kind === 'native');
+    if (!native) {
+      throw new ReadinessError('unsupported-asset', `no native asset for ${chainId}`);
+    }
+    const wrappedNative = chainAssets.find(
+      (a) => a.kind === 'wrapped-native' && a.wrappedNativeOf === native.assetId,
+    );
+    return wrappedNative ? { native, wrappedNative } : { native };
+  }
+
+  /**
+   * Validates every hop of a route against the supported asset registry.
+   * Returns the canonicalized hop list or throws on any unsupported asset.
+   */
+  validateRouteHops(
+    hops: readonly { chainId: string; fromAssetId: string; toAssetId: string }[],
+  ): { chainId: string; from: SupportedAssetEntry; to: SupportedAssetEntry }[] {
+    if (!Array.isArray(hops) || hops.length === 0) {
+      throw new ReadinessError('invalid-route', 'route must have at least one hop');
+    }
+    return hops.map((hop, index) => {
+      if (!isObject(hop)) {
+        throw new ReadinessError('invalid-route', `hop[${index}]`);
+      }
+      const chainId = assertId(
+        hop.chainId,
+        `hop[${index}].chainId`,
+        /^(evm:[1-9][0-9]*|soroban:[a-z0-9-]+)$/,
+      );
+      const from = this.resolveAsset(chainId, hop.fromAssetId);
+      const to = this.resolveAsset(chainId, hop.toAssetId);
+      return { chainId, from, to };
+    });
+  }
+
+  /** Returns the bounded provider timeout policy for quote providers. */
+  get providerTimeoutPolicy(): ProviderTimeoutPolicy {
+    return this.plan.providerTimeout;
+  }
+
+  /**
+   * Executes a provider call under the bounded timeout policy. A provider that
+   * exceeds the timeout is aborted; fallbacks are bounded and never silently
+   * select an unvalidated route.
+   */
+  async withProviderTimeout<T>(
+    provider: (signal: AbortSignal) => Promise<T>,
+    options: { fallbacks?: readonly ((signal: AbortSignal) => Promise<T>)[] } = {},
+  ): Promise<T> {
+    const policy = this.plan.providerTimeout;
+    const fallbacks = options.fallbacks ?? [];
+    if (fallbacks.length > policy.maxFallbacks) {
+      throw new ReadinessError('too-many-fallbacks');
+    }
+    const attempts = [provider, ...fallbacks];
+    let lastError: unknown;
+    for (let i = 0; i < attempts.length; i++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), policy.timeoutMs);
+      try {
+        return await attempts[i](controller.signal);
+      } catch (error) {
+        lastError = error;
+        if (controller.signal.aborted) {
+          throw new ReadinessError('provider-timeout');
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    throw new ReadinessError(
+      'provider-failed',
+      lastError instanceof Error ? lastError.message : 'all providers failed',
+    );
   }
 
   /** Emergency halt: only an authorized operator may move a chain to halted. */
@@ -483,12 +749,22 @@ export class ProductionReadinessGate {
         : 'In-flight messages exceed the reviewed bound',
     );
 
+    const chainAssets = this.assetsByChain.get(profile.chainId) ?? [];
+    add(
+      'supported-assets',
+      chainAssets.length > 0,
+      chainAssets.length > 0
+        ? `${chainAssets.length} supported asset(s) registered for ${profile.chainId}`
+        : `No supported assets registered for ${profile.chainId}`,
+    );
+
     return {
       chainId: profile.chainId,
       lifecycle,
       restartEpoch: epoch,
       ready: checks.every((check) => check.status === 'passed'),
       checks,
+      supportedAssetIds: chainAssets.map((a) => a.assetId),
     };
   }
 
@@ -572,6 +848,35 @@ export function testPlan(
     chains: [testProfile(), testProfile({ chainId: 'soroban:stellar' })],
     observers: ['observer-a', 'observer-b', 'observer-c'],
     operators: ['operator'],
+    supportedAssets: [
+      {
+        assetId: 'evm:1:native',
+        chainId: 'evm:1',
+        kind: 'native',
+        symbol: 'ETH',
+        decimals: 18,
+      },
+      {
+        assetId: 'evm:1:0x0000000000000000000000000000000000000001',
+        chainId: 'evm:1',
+        kind: 'wrapped-native',
+        symbol: 'WETH',
+        decimals: 18,
+        wrappedNativeOf: 'evm:1:native',
+      },
+      {
+        assetId: 'soroban:stellar:native',
+        chainId: 'soroban:stellar',
+        kind: 'native',
+        symbol: 'XLM',
+        decimals: 7,
+      },
+    ],
+    providerTimeout: {
+      timeoutMs: 5_000,
+      maxFallbacks: 2,
+      allowRetry: false,
+    },
     ...overrides,
   };
 }

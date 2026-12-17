@@ -13,6 +13,166 @@ export const CANARY_PARAMETER_SET = 'canary/1.0.0';
 export const MAX_CANARY_ROUTES = 128;
 export const MAX_TRACKED_WINDOWS = 4;
 export const MAX_TRANSFER_MINOR_UNITS = 10n ** 30n;
+export const MAX_PROVIDER_TIMEOUT_MS = 30_000;
+export const MAX_FALLBACK_HOPS = 2;
+
+/**
+ * Supported chain/asset registry. Every hop of a canary route must resolve to
+ * an entry here; provider data is never trusted to introduce new assets.
+ */
+export interface SupportedAsset {
+  readonly chain: string;
+  readonly symbol: string;
+  readonly kind: 'native' | 'wrapped-native' | 'token';
+  readonly decimals: number;
+  readonly wrappedOf?: string;
+}
+
+export const SUPPORTED_ASSETS: readonly SupportedAsset[] = [
+  { chain: 'evm-1', symbol: 'ETH', kind: 'native', decimals: 18 },
+  {
+    chain: 'evm-1',
+    symbol: 'WETH',
+    kind: 'wrapped-native',
+    decimals: 18,
+    wrappedOf: 'ETH',
+  },
+  { chain: 'evm-1', symbol: 'USDC', kind: 'token', decimals: 6 },
+  { chain: 'soroban-stellar', symbol: 'XLM', kind: 'native', decimals: 7 },
+  {
+    chain: 'soroban-stellar',
+    symbol: 'WXLM',
+    kind: 'wrapped-native',
+    decimals: 7,
+    wrappedOf: 'XLM',
+  },
+  { chain: 'soroban-stellar', symbol: 'USDC', kind: 'token', decimals: 6 },
+];
+
+const NATIVE_ALIASES: Readonly<Record<string, string>> = {
+  ETH: 'ETH',
+  WETH: 'ETH',
+  XLM: 'XLM',
+  WXLM: 'XLM',
+};
+
+/**
+ * Normalize native and wrapped-native identifiers to a canonical asset key so
+ * that ETH/WETH (and XLM/WXLM) are treated as the same underlying asset when
+ * validating hops. Unknown symbols are returned uppercase and unvalidated.
+ */
+export function normalizeAssetIdentifier(symbol: string): string {
+  const upper = symbol.trim().toUpperCase();
+  return NATIVE_ALIASES[upper] ?? upper;
+}
+
+export function isSupportedAsset(chain: string, symbol: string): boolean {
+  const normalized = normalizeAssetIdentifier(symbol);
+  return SUPPORTED_ASSETS.some(
+    (asset) =>
+      asset.chain === chain &&
+      normalizeAssetIdentifier(asset.symbol) === normalized,
+  );
+}
+
+export function isSupportedChain(chain: string): boolean {
+  return SUPPORTED_ASSETS.some((asset) => asset.chain === chain);
+}
+
+export interface ProviderTimeoutPolicy {
+  readonly timeoutMs: number;
+  readonly maxFallbackHops: number;
+  readonly allowFallback: boolean;
+}
+
+export function validateProviderTimeoutPolicy(
+  value: unknown,
+): ProviderTimeoutPolicy {
+  if (!isObject(value)) throw new CanaryError('invalid-timeout-policy');
+  const timeoutMs = positiveInt(
+    value.timeoutMs,
+    'timeoutMs',
+    1,
+    MAX_PROVIDER_TIMEOUT_MS,
+  );
+  const maxFallbackHops = positiveInt(
+    value.maxFallbackHops,
+    'maxFallbackHops',
+    0,
+    MAX_FALLBACK_HOPS,
+  );
+  if (typeof value.allowFallback !== 'boolean')
+    throw new CanaryError('invalid-timeout-policy', 'invalid allowFallback');
+  return { timeoutMs, maxFallbackHops, allowFallback: value.allowFallback };
+}
+
+export interface ProviderAttempt {
+  readonly provider: string;
+  readonly timedOut: boolean;
+  readonly elapsedMs: number;
+}
+
+export interface FallbackDecision {
+  readonly selectedProvider: string | null;
+  readonly timedOut: boolean;
+  readonly fallbackUsed: boolean;
+  readonly reason: string;
+}
+
+/**
+ * Bounded provider selection. A timeout or failure may only advance to the next
+ * provider while within the configured hop budget; otherwise the decision is
+ * to fail closed rather than silently selecting an unsafe fallback route.
+ */
+export function selectProviderWithBoundedFallback(
+  attempts: readonly ProviderAttempt[],
+  policy: ProviderTimeoutPolicy,
+): FallbackDecision {
+  if (attempts.length === 0) {
+    return {
+      selectedProvider: null,
+      timedOut: false,
+      fallbackUsed: false,
+      reason: 'no-providers',
+    };
+  }
+  let fallbackUsed = false;
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    if (attempt.elapsedMs > policy.timeoutMs || attempt.timedOut) {
+      if (!policy.allowFallback || fallbackUsed && i > policy.maxFallbackHops) {
+        return {
+          selectedProvider: null,
+          timedOut: true,
+          fallbackUsed,
+          reason: 'timeout-budget-exhausted',
+        };
+      }
+      if (i >= policy.maxFallbackHops) {
+        return {
+          selectedProvider: null,
+          timedOut: true,
+          fallbackUsed,
+          reason: 'fallback-hop-limit',
+        };
+      }
+      fallbackUsed = true;
+      continue;
+    }
+    return {
+      selectedProvider: attempt.provider,
+      timedOut: false,
+      fallbackUsed,
+      reason: fallbackUsed ? 'fallback-selected' : 'primary-selected',
+    };
+  }
+  return {
+    selectedProvider: null,
+    timedOut: true,
+    fallbackUsed,
+    reason: 'all-providers-timed-out',
+  };
+}
 
 export const CANARY_INVARIANTS = [
   'C-1',
@@ -169,6 +329,15 @@ export function validateCanaryPlan(value: unknown): CanaryPlan {
     if (sourceChain === destinationChain)
       throw new CanaryError('invalid-policy', 'route must cross chains');
     const asset = token(raw.asset, 'asset', /^[A-Z0-9]{2,12}$/);
+    if (!isSupportedChain(sourceChain) || !isSupportedChain(destinationChain)) {
+      throw new CanaryError('unsupported-chain', 'route chain not supported');
+    }
+    if (
+      !isSupportedAsset(sourceChain, asset) ||
+      !isSupportedAsset(destinationChain, asset)
+    ) {
+      throw new CanaryError('unsupported-asset', 'route asset not supported');
+    }
     const minWindowMs = positiveInt(
       raw.minWindowMs,
       'minWindowMs',
@@ -284,6 +453,12 @@ export class CanaryRouteRegistry {
       /^[a-z0-9][a-z0-9-]{2,63}$/,
     );
     const policy = this.assertRoute(routeId);
+    if (
+      !isSupportedAsset(policy.sourceChain, policy.asset) ||
+      !isSupportedAsset(policy.destinationChain, policy.asset)
+    ) {
+      throw new CanaryError('unsupported-asset', 'hop asset not supported');
+    }
     const amount = minorUnits(input.amountMinorUnits, 'amountMinorUnits');
     const observedAt = positiveInt(
       input.observedAt,
