@@ -36,6 +36,9 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
     ///         withdrawn as surplus (e.g. in-flight or pending liabilities).
     mapping(address => uint256) public totalObligations;
 
+    /// @notice Smallest amount accepted into escrow per token. Zero disables it.
+    mapping(address => uint256) public minimumEscrowAmount;
+
     /// @notice List of escrowed message IDs per recipient (for enumeration).
     mapping(address => bytes32[]) public recipientMessages;
 
@@ -100,6 +103,12 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
     /// @notice Thrown when reserving more than the unencumbered balance.
     error InsufficientLiquidity(address token, uint256 requested, uint256 available);
 
+    /// @notice Emitted when a token's dust threshold changes.
+    event MinimumEscrowAmountUpdated(address indexed token, uint256 previous, uint256 current);
+
+    /// @notice Thrown when a deposit is below the token's dust threshold.
+    error AmountBelowMinimum(address token, uint256 amount, uint256 minimum);
+
     /// @param admin Address granted ownership.
     constructor(address admin) Ownable(admin) {}
 
@@ -125,6 +134,10 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
             return;
         }
 
+        // Dust is refused, never absorbed, so the sender keeps it.
+        uint256 minimum = minimumEscrowAmount[token];
+        if (amount < minimum) revert AmountBelowMinimum(token, amount, minimum);
+
         // A liability is recorded only if the tokens behind it actually arrived.
         uint256 balanceBefore = IERC20(token).balanceOf(address(this));
         IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
@@ -143,6 +156,13 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
         recipientMessages[recipient].push(messageId);
 
         emit TokensEscrowed(messageId, recipient, token, amount);
+    }
+
+    /// @notice Set the dust threshold for a token. Existing entries stay claimable.
+    function setMinimumEscrowAmount(address token, uint256 minimum) external onlyOwner {
+        if (token == address(0)) revert ZeroAddress();
+        emit MinimumEscrowAmountUpdated(token, minimumEscrowAmount[token], minimum);
+        minimumEscrowAmount[token] = minimum;
     }
 
     /// @notice Claim escrowed tokens for a specific message ID.

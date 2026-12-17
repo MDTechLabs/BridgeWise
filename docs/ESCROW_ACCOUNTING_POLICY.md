@@ -44,3 +44,13 @@ Claims are paid first come, first served during a shortfall.
 
 A zero amount writes no entry, adds nothing to the recipient's message list and
 does not use up the message ID. It still emits `TokensEscrowed` with amount 0.
+
+## Dust
+
+The owner may set `minimumEscrowAmount` per token (default 0, no minimum).
+Smaller deposits revert, so the funds stay with the sender. A raised minimum
+does not affect entries already recorded.
+
+When `MessageReceiverCore` owns the escrow, a failed message below the minimum
+reverts as a whole, and the receiver has no function to change the minimum. Set
+it before transferring ownership to the receiver.
