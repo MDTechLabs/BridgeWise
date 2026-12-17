@@ -7,4 +7,8 @@ export type {
   StellarRoute,
   RouteValidationResult,
   StellarRouteValidatorOptions,
+  RouteValidityWindow,
+  RouteRegistryValidation,
+  RouteValidationIssue,
+  RouteValidationIssueCode,
 } from './stellar-route-validator';

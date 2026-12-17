@@ -20,6 +20,9 @@ contract RebalancingVault is Ownable, ReentrancyGuard {
 
     uint256 public keeperRewardBps = 50; // 0.5% default, owner-configurable, capped at 10%
 
+    /// @notice Maximum lifetime of a liquidity reservation before it can be released.
+    uint256 public reservationTtl = 1 hours;
+
     IERC20 public immutable asset;
 
     struct NetworkPool {
@@ -28,10 +31,27 @@ contract RebalancingVault is Ownable, ReentrancyGuard {
         bool supported;
     }
 
+    /// @notice A time-bounded claim on a network's reserve backing an in-flight transfer.
+    struct Reservation {
+        uint256 networkId;
+        uint256 amount;
+        uint256 expiresAt;
+        address owner;
+        bool active;
+    }
+
     mapping(uint256 => NetworkPool) public pools;
     uint256[] public supportedNetworks;
     uint256 public totalReserves;
     uint256 public keeperRewardPool;
+
+    /// @notice Reservations backing pending user transfer liabilities, per network.
+    mapping(uint256 => uint256) public reservedByNetwork;
+    /// @notice Total outstanding reservations across all networks.
+    uint256 public totalReserved;
+
+    mapping(uint256 => Reservation) public reservations;
+    uint256 public nextReservationId;
 
     event NetworkAdded(uint256 indexed networkId, uint256 targetRatioBps);
     event TargetRatioUpdated(uint256 indexed networkId, uint256 oldRatioBps, uint256 newRatioBps);
@@ -40,6 +60,11 @@ contract RebalancingVault is Ownable, ReentrancyGuard {
     event RebalanceExecuted(uint256 indexed fromNetwork, uint256 indexed toNetwork, uint256 amount, address indexed keeper, uint256 reward);
     event KeeperRewardPoolFunded(uint256 amount);
     event KeeperRewardBpsUpdated(uint256 oldBps, uint256 newBps);
+    event ReservationTtlUpdated(uint256 oldTtl, uint256 newTtl);
+    event ReservationCreated(uint256 indexed reservationId, uint256 indexed networkId, uint256 amount, address indexed owner, uint256 expiresAt);
+    event ReservationReleased(uint256 indexed reservationId, uint256 indexed networkId, uint256 amount, address indexed releasedBy, bool expired);
+    event ReservationConsumed(uint256 indexed reservationId, uint256 indexed networkId, uint256 amount, address indexed consumedBy);
+    event ReserveBelowObligations(uint256 indexed networkId, uint256 reserve, uint256 obligations);
 
     error NetworkNotSupported(uint256 networkId);
     error NetworkAlreadySupported(uint256 networkId);
@@ -47,6 +72,11 @@ contract RebalancingVault is Ownable, ReentrancyGuard {
     error InsufficientReserve(uint256 networkId, uint256 requested, uint256 available);
     error InsufficientRewardPool();
     error ZeroAmount();
+    error InvalidReservation(uint256 reservationId);
+    error ReservationNotExpired(uint256 reservationId);
+    error ReservationNotAuthorized(uint256 reservationId);
+    error InvalidTtl();
+    error ReserveBelowObligations(uint256 networkId, uint256 reserve, uint256 obligations);
 
     constructor(address _asset) Ownable(msg.sender) {
         require(_asset != address(0), "asset=0");
@@ -85,6 +115,17 @@ contract RebalancingVault is Ownable, ReentrancyGuard {
         emit KeeperRewardBpsUpdated(old, newBps);
     }
 
+    /**
+     * @notice Updates the reservation TTL. Only affects reservations created
+     *         after the change; existing reservations keep their expiry.
+     */
+    function setReservationTtl(uint256 newTtl) external onlyOwner {
+        if (newTtl == 0 || newTtl > 7 days) revert InvalidTtl();
+        uint256 old = reservationTtl;
+        reservationTtl = newTtl;
+        emit ReservationTtlUpdated(old, newTtl);
+    }
+
     // ------------------------------------------------------------------
     // Reserve tracking
     // ------------------------------------------------------------------
@@ -98,6 +139,9 @@ contract RebalancingVault is Ownable, ReentrancyGuard {
         NetworkPool storage pool = pools[networkId];
         if (!pool.supported) revert NetworkNotSupported(networkId);
 
+        uint256 obligations = reservedByNetwork[networkId];
+        if (newReserve < obligations) revert ReserveBelowObligations(networkId, newReserve, obligations);
+
         uint256 old = pool.reserve;
         totalReserves = totalReserves - old + newReserve;
         pool.reserve = newReserve;
@@ -105,6 +149,91 @@ contract RebalancingVault is Ownable, ReentrancyGuard {
         emit ReserveUpdated(networkId, old, newReserve);
 
         _checkAndEmitSkew(networkId);
+    }
+
+    // ------------------------------------------------------------------
+    // Liquidity reservations (expiry + release rules)
+    // ------------------------------------------------------------------
+
+    /**
+     * @notice Creates a time-bounded reservation against a network's reserve,
+     *         backing a pending user transfer liability.
+     */
+    function createReservation(uint256 networkId, uint256 amount) external onlyOwner returns (uint256 reservationId) {
+        if (amount == 0) revert ZeroAmount();
+        NetworkPool storage pool = pools[networkId];
+        if (!pool.supported) revert NetworkNotSupported(networkId);
+
+        uint256 available = availableReserve(networkId);
+        if (available < amount) revert InsufficientReserve(networkId, amount, available);
+
+        reservationId = ++nextReservationId;
+        uint256 expiresAt = block.timestamp + reservationTtl;
+
+        reservations[reservationId] = Reservation({
+            networkId: networkId,
+            amount: amount,
+            expiresAt: expiresAt,
+            owner: msg.sender,
+            active: true
+        });
+        reservedByNetwork[networkId] += amount;
+        totalReserved += amount;
+
+        emit ReservationCreated(reservationId, networkId, amount, msg.sender, expiresAt);
+    }
+
+    /**
+     * @notice Releases a reservation back to the network's available reserve.
+     *         The reservation owner may release at any time; anyone may release
+     *         once the reservation has expired.
+     */
+    function releaseReservation(uint256 reservationId) external nonReentrant {
+        Reservation storage r = reservations[reservationId];
+        if (!r.active) revert InvalidReservation(reservationId);
+
+        bool expired = block.timestamp >= r.expiresAt;
+        if (!expired && msg.sender != r.owner && msg.sender != owner()) {
+            revert ReservationNotAuthorized(reservationId);
+        }
+
+        r.active = false;
+        reservedByNetwork[r.networkId] -= r.amount;
+        totalReserved -= r.amount;
+
+        emit ReservationReleased(reservationId, r.networkId, r.amount, msg.sender, expired);
+    }
+
+    /**
+     * @notice Consumes an active reservation when the backed transfer settles.
+     *         The reserved amount is deducted from the network reserve.
+     */
+    function consumeReservation(uint256 reservationId) external onlyOwner nonReentrant {
+        Reservation storage r = reservations[reservationId];
+        if (!r.active) revert InvalidReservation(reservationId);
+
+        NetworkPool storage pool = pools[r.networkId];
+        if (pool.reserve < r.amount) revert InsufficientReserve(r.networkId, r.amount, pool.reserve);
+
+        r.active = false;
+        reservedByNetwork[r.networkId] -= r.amount;
+        totalReserved -= r.amount;
+
+        uint256 old = pool.reserve;
+        pool.reserve = old - r.amount;
+        totalReserves -= r.amount;
+
+        emit ReservationConsumed(reservationId, r.networkId, r.amount, msg.sender);
+        emit ReserveUpdated(r.networkId, old, pool.reserve);
+
+        _checkAndEmitSkew(r.networkId);
+    }
+
+    /// @notice Reserve available for new reservations or rebalances (excludes obligations).
+    function availableReserve(uint256 networkId) public view returns (uint256) {
+        uint256 reserve = pools[networkId].reserve;
+        uint256 obligations = reservedByNetwork[networkId];
+        return reserve > obligations ? reserve - obligations : 0;
     }
 
     function currentRatioBps(uint256 networkId) public view returns (uint256) {
@@ -157,7 +286,9 @@ contract RebalancingVault is Ownable, ReentrancyGuard {
         NetworkPool storage to = pools[toNetwork];
         if (!from.supported) revert NetworkNotSupported(fromNetwork);
         if (!to.supported) revert NetworkNotSupported(toNetwork);
-        if (from.reserve < amount) revert InsufficientReserve(fromNetwork, amount, from.reserve);
+
+        uint256 available = availableReserve(fromNetwork);
+        if (available < amount) revert InsufficientReserve(fromNetwork, amount, available);
 
         require(currentRatioBps(fromNetwork) > from.targetRatioBps, "source not overweight");
         require(currentRatioBps(toNetwork) < to.targetRatioBps, "destination not underweight");
@@ -188,5 +319,9 @@ contract RebalancingVault is Ownable, ReentrancyGuard {
     function getPool(uint256 networkId) external view returns (uint256 reserve, uint256 targetRatioBps, bool supported) {
         NetworkPool storage pool = pools[networkId];
         return (pool.reserve, pool.targetRatioBps, pool.supported);
+    }
+
+    function getReservation(uint256 reservationId) external view returns (Reservation memory) {
+        return reservations[reservationId];
     }
 }

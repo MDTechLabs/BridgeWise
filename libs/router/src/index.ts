@@ -18,6 +18,32 @@ export type {
   RoutingStrategy,
 } from "./types";
 
+export {
+  ROUTE_IDENTITY_VERSION,
+  DEFAULT_QUOTE_VALIDITY_WINDOW_MS,
+  MAX_QUOTE_VALIDITY_WINDOW_MS,
+  createRouteIdentity,
+  serializeRouteIdentity,
+  routeIdentitiesEqual,
+  createQuoteValidityWindow,
+  isQuoteExpired,
+  remainingValidityMs,
+  assertQuoteValid,
+  createEstimateBreakdown,
+  totalEstimateCost,
+  minimumReceivedAmount,
+  QuoteValidityError,
+} from "./quote-validity";
+export type {
+  RouteIdentity,
+  RouteIdentityInput,
+  QuoteValidityWindow,
+  QuoteValidityWindowInput,
+  EstimateBreakdown,
+  EstimateBreakdownInput,
+  QuoteValidityErrorCode,
+} from "./quote-validity";
+
 export { parseCorpusFile, assertCorpusConsistent, CorpusValidationError, CORPUS_LIMITS } from "./regression/corpus-validator";
 export { runConformanceSuite, formatConformanceReport, BUILT_IN_CASES } from "./conformance/runner";
 export type {
