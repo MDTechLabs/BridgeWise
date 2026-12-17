@@ -29,81 +29,6 @@ export {
   STELLAR_ADDRESS_PATTERN,
   SOLANA_ADDRESS_PATTERN,
 } from './validation/message-validator';
-export {
-  validateHopAgainstRegistry,
-  validateRouteHopsAgainstRegistry,
-  assertRouteHopsValidAgainstRegistry,
-  DEFAULT_HOP_VALIDATION_OPTIONS,
-  SUPPORTED_ASSET_REGISTRY,
-  isSupportedChain,
-  isSupportedAsset,
-  resolveSupportedAsset,
-} from './validation/hop-registry-validator';
-export type {
-  HopValidationError,
-  HopValidationErrorCode,
-  HopValidationResult,
-  HopValidationOptions,
-  RouteHopValidationResult,
-  SupportedAssetEntry,
-  SupportedAssetRegistry,
-} from './validation/hop-registry-validator';
-export {
-  BoundedQuoteProvider,
-  DEFAULT_PROVIDER_TIMEOUT_CONFIG,
-  ProviderTimeoutError,
-  ProviderFailureError,
-  isProviderTimeoutError,
-  isProviderFailureError,
-} from './quotes/bounded-quote-provider';
-export type {
-  BoundedQuoteProviderOptions,
-  ProviderTimeoutConfig,
-  ProviderQuoteRequest,
-  ProviderQuoteResponse,
-  ProviderQuoteAttempt,
-  ProviderQuoteOutcome,
-  QuoteProvider,
-} from './quotes/bounded-quote-provider';
-export {
-  ExecutionSnapshotBuilder,
-  buildExecutionSnapshot,
-  revalidateExecutionSnapshot,
-  assertExecutionSnapshotValid,
-  DEFAULT_SNAPSHOT_OPTIONS,
-} from './execution/execution-snapshot';
-export type {
-  ExecutionSnapshot,
-  ExecutionSnapshotOptions,
-  ExecutionRevalidationResult,
-  ExecutionRevalidationFailure,
-  ExecutionRevalidationFailureCode,
-  SnapshotBalance,
-  SnapshotAllowance,
-} from './execution/execution-snapshot';
-export {
-  FailClosedFallbackPolicy,
-  DEFAULT_FALLBACK_POLICY,
-  selectBoundedFallbackRoute,
-  isFallbackRouteSafe,
-} from './routing/fail-closed-fallback';
-export type {
-  FallbackPolicyOptions,
-  FallbackDecision,
-  FallbackDecisionReason,
-  FallbackCandidate,
-} from './routing/fail-closed-fallback';
-export {
-  RouteDecisionTelemetry,
-  createRouteDecisionTelemetry,
-  sanitizeTelemetryPayload,
-  DEFAULT_TELEMETRY_REDACT_KEYS,
-} from './telemetry/route-decision-telemetry';
-export type {
-  RouteDecisionTelemetryEvent,
-  RouteDecisionTelemetryOptions,
-  RouteDecisionOutcome,
-} from './telemetry/route-decision-telemetry';
 export type {
   MessageValidationError,
   MessageValidationErrorCode,
@@ -147,14 +72,12 @@ export type {
   DuplicateDetectorStats,
   MessageValidationOptions,
   MessageValidationStats,
-  HopValidationError as RelayerHopValidationError,
-  HopValidationResult as RelayerHopValidationResult,
-  RouteHopValidationResult as RelayerRouteHopValidationResult,
-  ProviderQuoteRequest as RelayerProviderQuoteRequest,
-  ProviderQuoteResponse as RelayerProviderQuoteResponse,
-  ProviderQuoteOutcome as RelayerProviderQuoteOutcome,
-  ExecutionSnapshot as RelayerExecutionSnapshot,
-  ExecutionRevalidationResult as RelayerExecutionRevalidationResult,
-  FallbackDecision as RelayerFallbackDecision,
-  RouteDecisionTelemetryEvent as RelayerRouteDecisionTelemetryEvent,
+  FeeComponent,
+  RouteFeeBreakdown,
+  RouteGasEstimates,
+  RouteIdentity,
+  QuoteValidityWindow,
+  QuoteRouteIdentity,
+  ProviderQuoteValidityWindow,
+  RouteExecutionPreconditions,
 } from './types';

@@ -44,6 +44,12 @@ export interface ChainConfig {
   supported?: boolean;
   /** Registry of assets supported on this chain. */
   supportedAssets?: SupportedAssetConfig[];
+  /** Maximum acceptable route-level price impact, in basis points (0-10000). */
+  maxPriceImpactBps?: number;
+  /** Maximum age of a quote before it must be revalidated, in milliseconds. */
+  quoteTtlMs?: number;
+  /** Allowlist of intermediary token addresses permitted in route construction. */
+  supportedIntermediaryTokens?: string[];
 }
 
 export interface ValidationIssue {
@@ -66,6 +72,9 @@ const ALLOWED_KEYS: ReadonlyArray<keyof ChainConfig> = [
   "confirmationDepth",
   "supported",
   "supportedAssets",
+  "maxPriceImpactBps",
+  "quoteTtlMs",
+  "supportedIntermediaryTokens",
 ];
 
 const ALLOWED_ASSET_KEYS: ReadonlyArray<keyof SupportedAssetConfig> = [
@@ -75,6 +84,11 @@ const ALLOWED_ASSET_KEYS: ReadonlyArray<keyof SupportedAssetConfig> = [
   "isNative",
   "isWrappedNative",
 ];
+
+/** Upper bound for basis-point values (100%). */
+const MAX_BPS = 10_000;
+/** Upper bound for quote TTL (24 hours) to keep validity windows bounded. */
+const MAX_QUOTE_TTL_MS = 24 * 60 * 60 * 1000;
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -246,6 +260,9 @@ export function validateChainConfig(input: unknown): ValidationResult<ChainConfi
     confirmationDepth,
     supported,
     supportedAssets,
+    maxPriceImpactBps,
+    quoteTtlMs,
+    supportedIntermediaryTokens,
   } = input;
 
   if (typeof name !== "string" || name.trim().length === 0) {
@@ -304,6 +321,63 @@ export function validateChainConfig(input: unknown): ValidationResult<ChainConfi
     }
   }
 
+  if (maxPriceImpactBps !== undefined) {
+    if (
+      typeof maxPriceImpactBps !== "number" ||
+      !Number.isInteger(maxPriceImpactBps) ||
+      maxPriceImpactBps < 0 ||
+      maxPriceImpactBps > MAX_BPS
+    ) {
+      errors.push({
+        path: "maxPriceImpactBps",
+        message: `maxPriceImpactBps must be an integer between 0 and ${MAX_BPS}`,
+      });
+    }
+  }
+
+  if (quoteTtlMs !== undefined) {
+    if (
+      typeof quoteTtlMs !== "number" ||
+      !Number.isInteger(quoteTtlMs) ||
+      quoteTtlMs <= 0 ||
+      quoteTtlMs > MAX_QUOTE_TTL_MS
+    ) {
+      errors.push({
+        path: "quoteTtlMs",
+        message: `quoteTtlMs must be an integer between 1 and ${MAX_QUOTE_TTL_MS}`,
+      });
+    }
+  }
+
+  if (supportedIntermediaryTokens !== undefined) {
+    if (!Array.isArray(supportedIntermediaryTokens)) {
+      errors.push({
+        path: "supportedIntermediaryTokens",
+        message: "supportedIntermediaryTokens must be an array of EVM addresses",
+      });
+    } else {
+      const seen = new Set<string>();
+      supportedIntermediaryTokens.forEach((token, index) => {
+        if (typeof token !== "string" || !EVM_ADDRESS_REGEX.test(token)) {
+          errors.push({
+            path: `supportedIntermediaryTokens[${index}]`,
+            message: "supportedIntermediaryTokens entries must be 0x-prefixed 40-hex EVM addresses",
+          });
+          return;
+        }
+        const normalized = token.toLowerCase();
+        if (seen.has(normalized)) {
+          errors.push({
+            path: `supportedIntermediaryTokens[${index}]`,
+            message: `duplicate intermediary token "${token}"`,
+          });
+          return;
+        }
+        seen.add(normalized);
+      });
+    }
+  }
+
   // Reject unknown keys so a typo (e.g. `rcpUrl`) is surfaced, not silently ignored.
   for (const key of Object.keys(input)) {
     if (!ALLOWED_KEYS.includes(key as keyof ChainConfig)) {
@@ -315,17 +389,29 @@ export function validateChainConfig(input: unknown): ValidationResult<ChainConfi
     return { success: false, errors };
   }
 
+  const data: ChainConfig = {
+    name: name as string,
+    chainId: chainId as number,
+    rpcUrl: rpcUrl as string,
+    bridgeRegistryAddress: bridgeRegistryAddress as string,
+    confirmationDepth: confirmationDepth as number,
+    supported: supported === undefined ? true : (supported as boolean),
+    supportedAssets: normalizedAssets,
+  };
+
+  if (maxPriceImpactBps !== undefined) {
+    data.maxPriceImpactBps = maxPriceImpactBps as number;
+  }
+  if (quoteTtlMs !== undefined) {
+    data.quoteTtlMs = quoteTtlMs as number;
+  }
+  if (supportedIntermediaryTokens !== undefined) {
+    data.supportedIntermediaryTokens = (supportedIntermediaryTokens as string[]).slice();
+  }
+
   return {
     success: true,
-    data: {
-      name: name as string,
-      chainId: chainId as number,
-      rpcUrl: rpcUrl as string,
-      bridgeRegistryAddress: bridgeRegistryAddress as string,
-      confirmationDepth: confirmationDepth as number,
-      supported: supported === undefined ? true : (supported as boolean),
-      supportedAssets: normalizedAssets,
-    },
+    data,
     errors: [],
   };
 }

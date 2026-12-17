@@ -24,8 +24,8 @@ export interface FeeBreakdownProps {
    * precedence over the value derived from principal, fees and slippage.
    */
   minReceived?: number;
-  /**
   minimumReceived?: number;
+  /**
    * Optional: display fees as USD equivalents alongside token amounts.
    * Pass the USD price of 1 token unit to enable this.
    */
@@ -44,6 +44,21 @@ export interface FeeBreakdownProps {
   isLoading?: boolean;
   /** Additional className for the outer wrapper */
   className?: string;
+
+  // --- End-to-end route component fees (all optional, backward compatible) ---
+
+  /** Swap / DEX fee (in token units) */
+  swapFee?: number;
+  /** Relayer fee (in token units) */
+  relayerFee?: number;
+  /** Gas cost on the source chain, in source native units (e.g. ETH) */
+  sourceGasFeeNative?: number;
+  /** Symbol of the source chain native token, e.g. "ETH" */
+  sourceNativeToken?: string;
+  /** Gas cost on the destination chain, in destination native units */
+  destinationGasFeeNative?: number;
+  /** Symbol of the destination chain native token, e.g. "MATIC" */
+  destinationNativeToken?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -266,8 +281,14 @@ export function TransactionFeeBreakdown({
   quoteExpiresAt,
   isLoading = false,
   className,
+  swapFee = 0,
+  relayerFee = 0,
+  sourceGasFeeNative,
+  sourceNativeToken,
+  destinationGasFeeNative,
+  destinationNativeToken,
 }: FeeBreakdownProps) {
-  const totalFee = bridgeFee + gasFee;
+  const totalFee = bridgeFee + gasFee + swapFee + relayerFee;
   const canonicalToken = normalizeTokenSymbol(token);
   const tokenLabel = formatTokenLabel(token);
   const expiresAt = quoteValidUntil ?? quoteExpiresAt;
@@ -363,6 +384,26 @@ export function TransactionFeeBreakdown({
               tokenPriceUsd={tokenPriceUsd}
             />
 
+            {swapFee > 0 && (
+              <FeeRow
+                label="Swap / DEX fee"
+                sublabel="Liquidity provider fee"
+                amount={swapFee}
+                token={token}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
+
+            {relayerFee > 0 && (
+              <FeeRow
+                label="Relayer fee"
+                sublabel="Destination execution relayer"
+                amount={relayerFee}
+                token={token}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
+
             <FeeRow
               label="Estimated gas"
               sublabel="Network execution cost"
@@ -370,6 +411,24 @@ export function TransactionFeeBreakdown({
               token={canonicalToken}
               tokenPriceUsd={tokenPriceUsd}
             />
+
+            {sourceGasFeeNative != null && (
+              <FeeRow
+                label="Source gas"
+                sublabel="Source chain native units"
+                amount={sourceGasFeeNative}
+                token={sourceNativeToken ?? 'native'}
+              />
+            )}
+
+            {destinationGasFeeNative != null && (
+              <FeeRow
+                label="Destination gas"
+                sublabel="Destination chain native units"
+                amount={destinationGasFeeNative}
+                token={destinationNativeToken ?? 'native'}
+              />
+            )}
 
             {slippagePercent != null && (
               <div

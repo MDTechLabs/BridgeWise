@@ -16,18 +16,38 @@ export interface RouteQuote {
   estimatedTimeSeconds: number;
   availableLiquidity?: string;
   status: 'success' | 'failed' | 'no_liquidity';
-  /** Optional validity window for the quote (epoch ms). */
-  validUntil?: number;
   /** Optional provider fee breakdown (distinct from gas). */
   providerFee?: {
     amount: string;
     decimals: number;
     exchangeRateToUsd?: number;
   };
-  /** Optional minimum received amount (base units or formatted string). */
-  minReceivedAmount?: string;
   /** Optional slippage tolerance in basis points. */
   slippageBps?: number;
+  /** Optional intermediary tokens traversed by the route (hop tokens). */
+  intermediaryTokens?: string[];
+  /** Optional list of supported intermediary tokens; when provided, routes using others are rejected. */
+  supportedIntermediaryTokens?: string[];
+  /** Route-level maximum price impact policy, expressed as a percentage (e.g. 1.5 = 1.5%). */
+  maxPriceImpactPercent?: number;
+  /** Observed price impact of this route, expressed as a percentage. */
+  priceImpactPercent?: number;
+  /** ISO timestamp or epoch ms after which the quote is no longer valid. */
+  validUntil?: string | number;
+  /** Minimum amount the user is guaranteed to receive, in output token base units. */
+  minReceivedAmount?: string;
+  /** End-to-end fee breakdown across all route components. */
+  fees?: {
+    bridgeFee?: { amount: string; decimals: number; exchangeRateToUsd?: number };
+    swapFee?: { amount: string; decimals: number; exchangeRateToUsd?: number };
+    relayerFee?: { amount: string; decimals: number; exchangeRateToUsd?: number };
+    gasFee?: { amount: string; decimals: number; exchangeRateToUsd?: number };
+  };
+  /** Gas cost estimates expressed in source and destination native units. */
+  gasEstimates?: {
+    sourceNative: { amount: string; decimals: number; symbol?: string; exchangeRateToUsd?: number };
+    destinationNative: { amount: string; decimals: number; symbol?: string; exchangeRateToUsd?: number };
+  };
 }
 
 export type SortCriteria = 'highest_output' | 'lowest_gas' | 'shortest_time';
@@ -82,6 +102,15 @@ const WRAPPED_NATIVE_ALIASES = new Set([
   'wmatic',
   'wavax',
 ]);
+
+export interface SortOptions {
+  /** Current time used to evaluate quote validity windows. Defaults to Date.now(). */
+  now?: number;
+  /** Default maximum price impact percentage applied when a route does not specify its own. */
+  defaultMaxPriceImpactPercent?: number;
+  /** Supported intermediary tokens applied when a route does not specify its own list. */
+  supportedIntermediaryTokens?: string[];
+}
 
 export class RouteSorter {
   /**
@@ -142,7 +171,7 @@ export class RouteSorter {
       reasons.push(`status_${quote.status ?? 'unknown'}`);
     }
 
-    if (typeof quote.validUntil === 'number' && quote.validUntil <= now) {
+    if (this.isStale(quote, { now })) {
       reasons.push('stale_quote');
     }
 
@@ -233,7 +262,7 @@ export class RouteSorter {
       gasFee,
       minReceived,
       estimatedTimeSeconds: quote.estimatedTimeSeconds,
-      validUntil: quote.validUntil,
+      validUntil: typeof quote.validUntil === "string" ? Date.parse(quote.validUntil) : quote.validUntil,
       status: quote.status,
       valid: validation.valid,
       reasons: validation.reasons,
@@ -241,29 +270,100 @@ export class RouteSorter {
   }
 
   /**
-   * Sort routes by given criteria, safely filtering or ranking failed/zero-liquidity quotes last.
-   * When a registry is provided, quotes are validated against it and stale/malformed
-   * quotes are ranked after valid ones.
+   * Calculate the end-to-end fee total in USD across all route components.
+   */
+  static calculateEndToEndFeesUsd(route: RouteQuote): number {
+    const fees = route.fees;
+    if (!fees) {
+      return this.calculateGasFeeUsd(route.gasFee);
+    }
+    const components = [fees.bridgeFee, fees.swapFee, fees.relayerFee, fees.gasFee];
+    return components.reduce((total, fee) => {
+      if (!fee) return total;
+      const raw = this.normalizeAmount(fee.amount, fee.decimals);
+      const rate = fee.exchangeRateToUsd ?? 1.0;
+      return total + raw * rate;
+    }, 0);
+  }
+
+  /**
+   * Calculate gas cost in USD using dual-unit gas estimates when available,
+   * falling back to the legacy gasFee field.
+   */
+  static calculateDualUnitGasUsd(route: RouteQuote): number {
+    if (route.gasEstimates) {
+      const source = route.gasEstimates.sourceNative;
+      const destination = route.gasEstimates.destinationNative;
+      const sourceUsd =
+        this.normalizeAmount(source.amount, source.decimals) * (source.exchangeRateToUsd ?? 1.0);
+      const destUsd =
+        this.normalizeAmount(destination.amount, destination.decimals) *
+        (destination.exchangeRateToUsd ?? 1.0);
+      return sourceUsd + destUsd;
+    }
+    return this.calculateGasFeeUsd(route.gasFee);
+  }
+
+  /**
+   * Determine whether a route uses any unsupported intermediary tokens.
+   */
+  static hasUnsupportedIntermediaryTokens(route: RouteQuote, options: SortOptions = {}): boolean {
+    const intermediaries = route.intermediaryTokens ?? [];
+    if (intermediaries.length === 0) return false;
+    const supported = route.supportedIntermediaryTokens ?? options.supportedIntermediaryTokens;
+    if (!supported) return false;
+    const supportedSet = new Set(supported);
+    return intermediaries.some((token) => !supportedSet.has(token));
+  }
+
+  /**
+   * Determine whether a route exceeds the configured maximum price impact policy.
+   */
+  static exceedsMaxPriceImpact(route: RouteQuote, options: SortOptions = {}): boolean {
+    const impact = route.priceImpactPercent;
+    if (impact === undefined) return false;
+    const maxImpact = route.maxPriceImpactPercent ?? options.defaultMaxPriceImpactPercent;
+    if (maxImpact === undefined) return false;
+    return impact > maxImpact;
+  }
+
+  /**
+   * Determine whether a route's validity window has expired.
+   */
+  static isStale(route: RouteQuote, options: SortOptions = {}): boolean {
+    if (route.validUntil === undefined) return false;
+    const now = options.now ?? Date.now();
+    const validUntil =
+      typeof route.validUntil === 'number' ? route.validUntil : Date.parse(route.validUntil);
+    if (isNaN(validUntil)) return true;
+    return !Number.isFinite(validUntil) || now >= validUntil;
+  }
+
+  /**
+   * Sort routes by given criteria, safely filtering or ranking failed/zero-liquidity,
+   * stale, unsupported-intermediary and excessive-price-impact quotes last.
    */
   static sortRoutes(
     routes: RouteQuote[],
     criteria: SortCriteria = 'highest_output',
-    registry?: SupportedAssetRegistry,
+    registryOrOptions: SupportedAssetRegistry | SortOptions = {},
     now: number = Date.now(),
   ): RouteQuote[] {
+    const registry = "chains" in registryOrOptions ? registryOrOptions : undefined;
+    const options: SortOptions = "chains" in registryOrOptions ? { now } : registryOrOptions;
     const validRoutes: RouteQuote[] = [];
     const invalidRoutes: RouteQuote[] = [];
 
     for (const route of routes) {
       const liquidity = route.availableLiquidity ? parseFloat(route.availableLiquidity) : Infinity;
-      let isValid = route.status === 'success' && liquidity > 0;
-
-      if (isValid && registry) {
-        const validation = this.validateQuote(route, registry, now);
-        isValid = validation.valid;
-      }
-
-      if (!isValid) {
+      const isInvalid =
+        route.status !== 'success' ||
+        !(liquidity > 0) ||
+        this.hasUnsupportedIntermediaryTokens(route, options) ||
+        this.exceedsMaxPriceImpact(route, options) ||
+        this.isStale(route, options) ||
+        (registry !== undefined && !this.validateQuote(route, registry, options.now ?? now).valid);
+      if (isInvalid) {
         invalidRoutes.push(route);
       } else {
         validRoutes.push(route);
@@ -278,8 +378,8 @@ export class RouteSorter {
       }
 
       if (criteria === 'lowest_gas') {
-        const gasA = this.calculateGasFeeUsd(a.gasFee);
-        const gasB = this.calculateGasFeeUsd(b.gasFee);
+        const gasA = this.calculateDualUnitGasUsd(a);
+        const gasB = this.calculateDualUnitGasUsd(b);
         return gasA - gasB;
       }
 

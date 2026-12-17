@@ -97,6 +97,13 @@ export class UnsupportedAssetError extends Error {
   }
 }
 
+export class UnsupportedTokenError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsupportedTokenError";
+  }
+}
+
 // ─── Registry ─────────────────────────────────────────────────────────────────
 
 /**
@@ -110,6 +117,7 @@ export class TokenRegistry {
   private readonly tokens: Map<string, TokenMetadata> = new Map();
   /** canonical symbol -> wrapped-native symbol, per chain. */
   private readonly wrappedNative: Map<number, Map<string, string>> = new Map();
+  private readonly chainNames: Map<string, number> = new Map();
 
   // ─── Registration ──────────────────────────────────────────────────────
 
@@ -247,14 +255,6 @@ export class TokenRegistry {
 
   has(symbol: string): boolean {
     return this.tokens.has(symbol.toUpperCase());
-  }
-
-  /** True when the token has a usable address (or native sentinel) on `chainId`. */
-  isSupportedOnChain(symbol: string, chainId: number): boolean {
-    const token = this.get(symbol);
-    if (!token) return false;
-    if (token.addresses[chainId]) return true;
-    return token.tags?.includes("native") === true;
   }
 
   /**
@@ -412,6 +412,113 @@ export class TokenRegistry {
     return undefined;
   }
 
+  /**
+   * Resolve a chain identifier (numeric chain ID or chain name) to a numeric
+   * chain ID. Chain names are matched case-insensitively against the token's
+   * registered chain IDs via the optional `chainNames` map.
+   */
+  resolveChainId(chain: number | string): number | undefined {
+    if (typeof chain === "number") {
+      return Number.isInteger(chain) ? chain : undefined;
+    }
+    const trimmed = chain.trim();
+    if (!trimmed) return undefined;
+    if (/^\d+$/.test(trimmed)) return Number(trimmed);
+    const normalised = trimmed.toLowerCase();
+    return this.chainNames.get(normalised);
+  }
+
+  /**
+   * Check whether a token (by symbol or contract address) is supported on the
+   * given chain (chain ID or chain name). Lookups are case-insensitive.
+   */
+  isSupportedOnChain(
+    token: string,
+    chain: number | string,
+  ): boolean {
+    return this.getSupportedOnChain(token, chain) !== undefined;
+  }
+
+  /**
+   * Return normalised token metadata when the token is supported on the given
+   * chain, or `undefined` when it is not. Accepts either a symbol or a contract
+   * address (case-insensitive).
+   */
+  getSupportedOnChain(
+    token: string,
+    chain: number | string,
+  ): TokenMetadata | undefined {
+    const chainId = this.resolveChainId(chain);
+    if (chainId === undefined) return undefined;
+    const trimmed = token?.trim();
+    if (!trimmed) return undefined;
+
+    const bySymbol = this.get(trimmed);
+    if (bySymbol) {
+      return chainId in bySymbol.addresses ? bySymbol : undefined;
+    }
+
+    const byAddress = this.getByAddress(chainId, trimmed);
+    return byAddress;
+  }
+
+  /**
+   * Validate an intermediary token against the supported chain/asset registry.
+   * Returns normalised token metadata or throws `UnsupportedTokenError` with a
+   * clear message describing why the token cannot be used on the chain.
+   */
+  validateIntermediaryToken(
+    token: string,
+    chain: number | string,
+  ): TokenMetadata {
+    const chainId = this.resolveChainId(chain);
+    if (chainId === undefined) {
+      throw new UnsupportedTokenError(
+        `Unsupported chain "${String(chain)}" for intermediary token "${token}"`,
+      );
+    }
+    const trimmed = token?.trim();
+    if (!trimmed) {
+      throw new UnsupportedTokenError(
+        `Intermediary token must be a non-empty symbol or address`,
+      );
+    }
+
+    const bySymbol = this.get(trimmed);
+    if (bySymbol) {
+      if (!(chainId in bySymbol.addresses)) {
+        throw new UnsupportedTokenError(
+          `Token "${bySymbol.symbol}" is not supported on chain ${chainId}`,
+        );
+      }
+      return bySymbol;
+    }
+
+    const byAddress = this.getByAddress(chainId, trimmed);
+    if (byAddress) return byAddress;
+
+    throw new UnsupportedTokenError(
+      `Unsupported intermediary token "${trimmed}" on chain ${chainId}`,
+    );
+  }
+
+  /**
+   * Register a human-readable chain name (e.g. "ethereum", "polygon") mapped to
+   * its numeric chain ID so chain-name lookups can be resolved.
+   */
+  registerChainName(name: string, chainId: number): void {
+    const normalised = name?.trim().toLowerCase();
+    if (!normalised) {
+      throw new TokenRegistrationError("Chain name must be a non-empty string");
+    }
+    if (!Number.isInteger(chainId) || chainId <= 0) {
+      throw new TokenRegistrationError(
+        `Chain ID must be a positive integer, received ${chainId}`,
+      );
+    }
+    this.chainNames.set(normalised, chainId);
+  }
+
   // ─── Filtering ─────────────────────────────────────────────────────────
 
   /** All registered tokens as an array, in registration order. */
@@ -547,6 +654,11 @@ export class TokenRegistry {
 
 /** Pre-loaded registry with common cross-chain tokens. Import and extend as needed. */
 export const defaultTokenRegistry = new TokenRegistry();
+
+defaultTokenRegistry.registerChainName("ethereum", 1);
+defaultTokenRegistry.registerChainName("polygon", 137);
+defaultTokenRegistry.registerChainName("bnb", 56);
+defaultTokenRegistry.registerChainName("bsc", 56);
 
 defaultTokenRegistry.registerBatch([
   {
