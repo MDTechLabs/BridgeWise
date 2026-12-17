@@ -19,6 +19,18 @@ contract SignerPolicy {
     uint64 public constant MIN_SIMULATION_AGE = 5;
     uint64 public constant MAX_SIMULATION_AGE = 7 days;
 
+    uint8 public constant REASON_OK = 0;
+    uint8 public constant REASON_SIMULATION_MISSING = 1;
+    uint8 public constant REASON_SIMULATION_CONSUMED = 2;
+    uint8 public constant REASON_SIMULATION_REVOKED = 3;
+    uint8 public constant REASON_CHAIN_DISABLED = 4;
+    uint8 public constant REASON_SIMULATION_STALE = 5;
+    uint8 public constant REASON_CONFIRMATIONS_NOT_MET = 6;
+    uint8 public constant REASON_UNKNOWN_SIGNER = 7;
+    uint8 public constant REASON_DESTINATION_NOT_ALLOWED = 8;
+    uint8 public constant REASON_METHOD_NOT_ALLOWED = 9;
+    uint8 public constant REASON_SIMULATION_MISMATCH = 10;
+
     struct ChainConfig {
         bool enabled;
         uint32 requiredConfirmations;
@@ -45,10 +57,14 @@ contract SignerPolicy {
     uint256 public totalAuthorized;
 
     event AdminChanged(address indexed previousAdmin, address indexed newAdmin);
-    event ChainConfigUpdated(uint32 indexed chainId, bool enabled, uint32 requiredConfirmations, uint64 maxSimulationAge);
+    event ChainConfigUpdated(
+        uint32 indexed chainId, bool enabled, uint32 requiredConfirmations, uint64 maxSimulationAge
+    );
     event ExecutorUpdated(address indexed executor, bool allowed);
     event SignerUpdated(address indexed signer, bool allowed);
-    event DestinationUpdated(address indexed signer, uint32 indexed chainId, address indexed destination, bool allowed);
+    event DestinationUpdated(
+        address indexed signer, uint32 indexed chainId, address indexed destination, bool allowed
+    );
     event MethodUpdated(address indexed signer, bytes4 indexed selector, bool allowed);
     event SimulationRecorded(
         bytes32 indexed operationId,
@@ -74,6 +90,7 @@ contract SignerPolicy {
     error UnauthorizedExecutor();
     error ZeroAddress();
     error ZeroValue();
+    error FutureTimestamp();
     error UnknownSigner();
     error ChainDisabled();
     error InvalidChainConfig();
@@ -83,6 +100,7 @@ contract SignerPolicy {
     error DestinationNotAllowed();
     error MethodNotAllowed();
     error SimulationMissing();
+    error SimulationAlreadyActive();
     error SimulationStale();
     error SimulationRevokedError();
     error SimulationMismatch();
@@ -122,10 +140,10 @@ contract SignerPolicy {
 
     function _setChainConfig(uint32 chainId, ChainConfig memory config) internal {
         if (
-            config.requiredConfirmations < MIN_CONFIRMATIONS ||
-            config.requiredConfirmations > MAX_CONFIRMATIONS ||
-            config.maxSimulationAge < MIN_SIMULATION_AGE ||
-            config.maxSimulationAge > MAX_SIMULATION_AGE
+            config.requiredConfirmations < MIN_CONFIRMATIONS
+                || config.requiredConfirmations > MAX_CONFIRMATIONS
+                || config.maxSimulationAge < MIN_SIMULATION_AGE
+                || config.maxSimulationAge > MAX_SIMULATION_AGE
         ) revert InvalidChainConfig();
         chainConfig[chainId] = config;
         emit ChainConfigUpdated(
@@ -147,7 +165,10 @@ contract SignerPolicy {
         emit SignerUpdated(signer, allowed);
     }
 
-    function allowDestination(address signer, uint32 chainId, address destination) external onlyAdmin {
+    function allowDestination(address signer, uint32 chainId, address destination)
+        external
+        onlyAdmin
+    {
         if (!isSigner[signer]) revert UnknownSigner();
         if (!chainConfig[chainId].enabled) revert ChainDisabled();
         if (destination == address(0)) revert ZeroAddress();
@@ -158,7 +179,10 @@ contract SignerPolicy {
         emit DestinationUpdated(signer, chainId, destination, true);
     }
 
-    function revokeDestination(address signer, uint32 chainId, address destination) external onlyAdmin {
+    function revokeDestination(address signer, uint32 chainId, address destination)
+        external
+        onlyAdmin
+    {
         if (!allowedDestination[signer][chainId][destination]) return;
         allowedDestination[signer][chainId][destination] = false;
         destinationCount[signer] -= 1;
@@ -216,14 +240,17 @@ contract SignerPolicy {
         if (!allowedDestination[signer][chainId][destination]) revert DestinationNotAllowed();
         if (!allowedMethod[signer][selector]) revert MethodNotAllowed();
         if (observedBlock == 0 || observedAt == 0) revert ZeroValue();
+        if (observedAt > block.timestamp) revert FutureTimestamp();
         if (observedConfirmations < config.requiredConfirmations) revert ConfirmationsNotMet();
 
         Simulation storage simulation = _simulations[operationId];
         if (simulation.consumed) revert MessageReplayed();
-        if (!simulation.revoked && simulation.recordedAt != 0) {
-            if (block.timestamp <= simulation.recordedAt + config.maxSimulationAge) {
-                revert SimulationStale();
-            }
+        // Allow overwriting only if the prior unconsumed simulation is already expired or revoked.
+        if (
+            !simulation.revoked && simulation.recordedAt != 0
+                && block.timestamp <= uint256(simulation.recordedAt) + config.maxSimulationAge
+        ) {
+            revert SimulationAlreadyActive();
         }
 
         bytes32 hash = operationHash(
@@ -262,29 +289,14 @@ contract SignerPolicy {
         bytes4 selector,
         bytes32 payloadHash
     ) external onlyExecutor {
-        Simulation storage simulation = _simulations[operationId];
-        if (simulation.recordedAt == 0) revert SimulationMissing();
-        if (simulation.consumed) revert MessageReplayed();
-        if (simulation.revoked) revert SimulationRevokedError();
-
-        ChainConfig memory config = chainConfig[chainId];
-        if (!config.enabled) revert ChainDisabled();
-        if (block.timestamp > simulation.recordedAt + config.maxSimulationAge) {
-            revert SimulationStale();
-        }
-        if (block.number < simulation.recordedBlock + config.requiredConfirmations) {
-            revert ConfirmationsNotMet();
-        }
-        if (!isSigner[signer]) revert UnknownSigner();
-        if (!allowedDestination[signer][chainId][destination]) revert DestinationNotAllowed();
-        if (!allowedMethod[signer][selector]) revert MethodNotAllowed();
-
-        bytes32 expected = operationHash(
+        (bool ok, uint8 reasonCode) = _evaluateAuthorization(
             operationId, signer, chainId, destination, selector, payloadHash
         );
-        if (simulation.operationHash != expected) revert SimulationMismatch();
+        if (!ok) {
+            _revertForReason(reasonCode);
+        }
 
-        simulation.consumed = true;
+        _simulations[operationId].consumed = true;
         totalAuthorized += 1;
         emit AuthorizationGranted(
             operationId, signer, chainId, destination, selector, msg.sender
@@ -303,25 +315,57 @@ contract SignerPolicy {
         bytes4 selector,
         bytes32 payloadHash
     ) external view returns (bool ok, uint8 reasonCode) {
+        return _evaluateAuthorization(
+            operationId, signer, chainId, destination, selector, payloadHash
+        );
+    }
+
+    function _evaluateAuthorization(
+        bytes32 operationId,
+        address signer,
+        uint32 chainId,
+        address destination,
+        bytes4 selector,
+        bytes32 payloadHash
+    ) internal view returns (bool ok, uint8 reasonCode) {
         Simulation memory simulation = _simulations[operationId];
-        if (simulation.recordedAt == 0) return (false, 1);
-        if (simulation.consumed) return (false, 2);
-        if (simulation.revoked) return (false, 3);
+        if (simulation.recordedAt == 0) return (false, REASON_SIMULATION_MISSING);
+        if (simulation.consumed) return (false, REASON_SIMULATION_CONSUMED);
+        if (simulation.revoked) return (false, REASON_SIMULATION_REVOKED);
+
         ChainConfig memory config = chainConfig[chainId];
-        if (!config.enabled) return (false, 4);
-        if (block.timestamp > simulation.recordedAt + config.maxSimulationAge) {
-            return (false, 5);
+        if (!config.enabled) return (false, REASON_CHAIN_DISABLED);
+        if (block.timestamp > uint256(simulation.recordedAt) + config.maxSimulationAge) {
+            return (false, REASON_SIMULATION_STALE);
         }
-        if (block.number < simulation.recordedBlock + config.requiredConfirmations) {
-            return (false, 6);
+        if (block.number < uint256(simulation.recordedBlock) + config.requiredConfirmations) {
+            return (false, REASON_CONFIRMATIONS_NOT_MET);
         }
-        if (!isSigner[signer]) return (false, 7);
-        if (!allowedDestination[signer][chainId][destination]) return (false, 8);
-        if (!allowedMethod[signer][selector]) return (false, 9);
+        if (!isSigner[signer]) return (false, REASON_UNKNOWN_SIGNER);
+        if (!allowedDestination[signer][chainId][destination]) {
+            return (false, REASON_DESTINATION_NOT_ALLOWED);
+        }
+        if (!allowedMethod[signer][selector]) return (false, REASON_METHOD_NOT_ALLOWED);
+
         bytes32 expected = operationHash(
             operationId, signer, chainId, destination, selector, payloadHash
         );
-        if (simulation.operationHash != expected) return (false, 10);
-        return (true, 0);
+        if (simulation.operationHash != expected) return (false, REASON_SIMULATION_MISMATCH);
+
+        return (true, REASON_OK);
+    }
+
+    function _revertForReason(uint8 reasonCode) internal pure {
+        if (reasonCode == REASON_SIMULATION_MISSING) revert SimulationMissing();
+        if (reasonCode == REASON_SIMULATION_CONSUMED) revert MessageReplayed();
+        if (reasonCode == REASON_SIMULATION_REVOKED) revert SimulationRevokedError();
+        if (reasonCode == REASON_CHAIN_DISABLED) revert ChainDisabled();
+        if (reasonCode == REASON_SIMULATION_STALE) revert SimulationStale();
+        if (reasonCode == REASON_CONFIRMATIONS_NOT_MET) revert ConfirmationsNotMet();
+        if (reasonCode == REASON_UNKNOWN_SIGNER) revert UnknownSigner();
+        if (reasonCode == REASON_DESTINATION_NOT_ALLOWED) revert DestinationNotAllowed();
+        if (reasonCode == REASON_METHOD_NOT_ALLOWED) revert MethodNotAllowed();
+        if (reasonCode == REASON_SIMULATION_MISMATCH) revert SimulationMismatch();
+        revert SimulationMissing();
     }
 }

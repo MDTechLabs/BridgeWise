@@ -30,6 +30,9 @@ interface ISupportedAssetRegistry {
 contract BatchBridgeRouter {
     using SafeERC20 for IERC20;
 
+    /// @notice Maximum number of bridge hops permitted in a single batch.
+    uint256 public constant MAX_BATCH_SIZE = 32;
+
     /// @notice Emitted once per batch with an aggregated payload describing all
     ///         individual bridge operations.
     event BatchBridgeDispatched(
@@ -47,6 +50,7 @@ contract BatchBridgeRouter {
 
     error LengthMismatch();
     error EmptyBatch();
+    error BatchTooLarge(uint256 count, uint256 maxBatchSize);
     error ZeroAddress();
     error UnsupportedChain(uint32 chainId);
     error UnsupportedAsset(uint32 chainId, address token);
@@ -74,6 +78,7 @@ contract BatchBridgeRouter {
     ) external {
         uint256 count = tokens.length;
         if (count == 0) revert EmptyBatch();
+        if (count > MAX_BATCH_SIZE) revert BatchTooLarge(count, MAX_BATCH_SIZE);
         if (
             amounts.length != count ||
             destinationChainIds.length != count ||
@@ -85,7 +90,7 @@ contract BatchBridgeRouter {
         // Validate every hop against the supported asset/chain registry before
         // any token transfer occurs, so unsupported or malformed hops revert
         // the whole batch atomically.
-        for (uint256 i = 0; i < count; i++) {
+        for (uint256 i = 0; i < count;) {
             address token = tokens[i];
             uint256 amount = amounts[i];
             uint32 destinationChainId = destinationChainIds[i];
@@ -100,18 +105,28 @@ contract BatchBridgeRouter {
             if (!registry.isAssetSupported(destinationChainId, token)) {
                 revert UnsupportedAsset(destinationChainId, token);
             }
+
+            unchecked {
+                ++i;
+            }
         }
 
-        for (uint256 i = 0; i < count; i++) {
+        for (uint256 i = 0; i < count;) {
             address token = tokens[i];
             uint256 amount = amounts[i];
+            uint32 destinationChainId = destinationChainIds[i];
+            bytes32 recipient = recipients[i];
 
             // Pull tokens from the caller and forward directly to the vault.
             // SafeERC20 reverts automatically on transfer failures.
             IERC20(token).safeTransferFrom(msg.sender, address(vault), amount);
-            vault.lock(destinationChainIds[i], token, amount, recipients[i]);
+            vault.lock(destinationChainId, token, amount, recipient);
 
             totalAmount += amount;
+
+            unchecked {
+                ++i;
+            }
         }
 
         bytes memory payload = abi.encode(tokens, amounts, destinationChainIds, recipients);
