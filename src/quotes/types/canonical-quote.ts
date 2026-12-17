@@ -35,6 +35,12 @@ export interface StellarBridgeQuoteOutput {
   outputAmount: string;
   netOutputAmount: string;
   minOutputAmount: string;
+  /** Estimated destination amount before slippage and route fees. */
+  estimatedOutputAmount?: string;
+  /** Guaranteed destination amount after applying slippage. */
+  minimumOutputAmount?: string;
+  /** User/provider slippage tolerance in basis points. */
+  slippageBps?: number;
 }
 
 /** Provider-normalized quote consumed by Stellar routing and comparison. */

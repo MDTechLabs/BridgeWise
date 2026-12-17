@@ -111,6 +111,10 @@ export interface RouteFeeBreakdown {
   minimumReceivedAsset: string;
   /** Slippage tolerance applied to the quote, in basis points. */
   slippageBps: number;
+  /** Estimated destination amount before fees/slippage, in the destination asset's smallest units. */
+  estimatedOutput: string;
+  /** Destination-chain asset `estimatedOutput` is denominated in. */
+  estimatedOutputAsset: string;
 }
 
 /** Gas cost estimates expressed in the native currency of each chain the route touches. */

@@ -88,4 +88,22 @@ describe('RouteRanker network-aware scoring', () => {
     const ranked = routeRanker.rankRoutes(routes);
     expect(ranked.map((route) => route.id)).not.toContain('route-unavailable');
   });
+
+  it('rejects routes without an enforceable minimum output', () => {
+    const malformed = { ...baseRoute('route-malformed'), minAmount: undefined } as unknown as BridgeRoute;
+    const valid = baseRoute('route-valid');
+
+    const ranked = routeRanker.rankRoutes([malformed, valid]);
+
+    expect(ranked.map((route) => route.id)).toEqual(['route-valid']);
+  });
+
+  it('uses deterministic tie-breakers when weighted scores are equal', () => {
+    const providerZ = { ...baseRoute('route-z'), provider: 'z-provider' };
+    const providerA = { ...baseRoute('route-a'), provider: 'a-provider' };
+
+    const ranked = routeRanker.rankRoutes([providerZ, providerA]);
+
+    expect(ranked.map((route) => route.id)).toEqual(['route-a', 'route-z']);
+  });
 });

@@ -84,6 +84,12 @@ export interface BridgeRoute {
   stale?: boolean;
   /** Whether the provider failed or timed out while producing this quote. */
   providerFailed?: boolean;
+  /** Estimated destination output before fees/slippage. */
+  estimatedOutputAmount?: string;
+  /** Guaranteed destination output after fees/slippage. */
+  minimumOutputAmount?: string;
+  /** Slippage tolerance in basis points. */
+  slippageBps?: number;
 }
 
 export interface BridgeRouteHop {
@@ -468,7 +474,17 @@ export class RouteRanker {
           score: this.calculateFinalScore(route.breakdown, finalCriteria),
           priceImpactPolicy: this.evaluatePriceImpactPolicy(route, finalCriteria),
         }))
-        .sort((a, b) => b.score - a.score)
+        .sort((a, b) => {
+          const scoreDiff = b.score - a.score;
+          if (Math.abs(scoreDiff) > Number.EPSILON) return scoreDiff;
+          const feeDiff = this.getFeeValue(a) - this.getFeeValue(b);
+          if (feeDiff !== 0) return feeDiff;
+          const timeDiff = a.estimatedTime - b.estimatedTime;
+          if (timeDiff !== 0) return timeDiff;
+          if (a.successRate !== b.successRate) return b.successRate - a.successRate;
+          if (a.provider !== b.provider) return a.provider.localeCompare(b.provider);
+          return a.id.localeCompare(b.id);
+        })
         .map((route, index) => ({
           ...route,
           rank: index + 1,
@@ -544,8 +560,26 @@ export class RouteRanker {
     criteria: RankingCriteria,
     now: number
   ): string | null {
-    const validation = this.validateRoute(route);
-    if (!validation.valid) return validation.reasons[0];
+    const minimumOutput = route.minimumOutputAmount ??
+      route.feeBreakdown?.minimumReceived ??
+      route.minAmount;
+    if (!minimumOutput || minimumOutput.trim() === '') {
+      return 'minimum_output_not_enforceable';
+    }
+    const minimumValue = Number(minimumOutput);
+    if (!Number.isFinite(minimumValue) || minimumValue <= 0) {
+      return 'minimum_output_not_enforceable';
+    }
+    if (route.estimatedOutputAmount !== undefined) {
+      const estimatedValue = Number(route.estimatedOutputAmount);
+      if (!Number.isFinite(estimatedValue) || estimatedValue <= 0 || minimumValue > estimatedValue) {
+        return 'minimum_output_not_enforceable';
+      }
+    }
+    if (route.slippageBps !== undefined &&
+        (!Number.isInteger(route.slippageBps) || route.slippageBps < 0 || route.slippageBps > 10000)) {
+      return 'minimum_output_not_enforceable';
+    }
 
     // Reject quotes that failed validation against the chain/asset registry.
     if (route.validated === false) {

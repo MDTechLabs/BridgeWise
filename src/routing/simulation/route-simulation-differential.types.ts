@@ -40,6 +40,23 @@ export interface EngineSimulationResult {
   traceHash?: string;
 }
 
+export type SimulationRevertCode =
+  | 'INSUFFICIENT_LIQUIDITY'
+  | 'INSUFFICIENT_BALANCE'
+  | 'INSUFFICIENT_ALLOWANCE'
+  | 'SLIPPAGE_EXCEEDED'
+  | 'EXPIRED_QUOTE'
+  | 'CONTRACT_REVERT'
+  | 'OUT_OF_GAS'
+  | 'RPC_TIMEOUT'
+  | 'UNKNOWN_SIMULATION_ERROR';
+
+export interface ClassifiedSimulationRevert {
+  code: SimulationRevertCode;
+  actionableMessage: string;
+  retryable: boolean;
+}
+
 export interface SimulationDifferentialConfig {
   maxAllowedOutputDivergenceBps: number; // e.g. 20 bps = 0.20%
   maxAllowedFeeDivergenceBps: number; // e.g. 500 bps = 5.0%
@@ -68,6 +85,7 @@ export interface RouteSimulationDifferentialReport {
     discrepancyDescription?: string;
     agreedOnRevert?: boolean;
     recommendedAction: 'PROCEED' | 'HOLD_FOR_REVIEW' | 'REJECT_ROUTE';
+    revertClassification?: ClassifiedSimulationRevert;
     divergenceDetails?: {
       primaryOutput: string;
       secondaryOutputs: { engineId: string; output: string; deltaBps: number }[];
@@ -79,4 +97,33 @@ export interface RouteSimulationDifferentialReport {
 export interface ISimulationEngine {
   readonly engineId: string;
   simulate(route: RouteSimulationTarget): Promise<EngineSimulationResult>;
+}
+
+export function classifySimulationRevert(reason?: string): ClassifiedSimulationRevert {
+  const normalized = (reason ?? '').toLowerCase();
+  if (/timeout|deadline|timed out|rpc/.test(normalized)) {
+    return { code: 'RPC_TIMEOUT', actionableMessage: 'Retry the simulation or refresh provider connectivity.', retryable: true };
+  }
+  if (/out of gas|intrinsic gas|gas required/.test(normalized)) {
+    return { code: 'OUT_OF_GAS', actionableMessage: 'Increase the execution gas limit and re-run the quote simulation.', retryable: true };
+  }
+  if (/allowance|approved? amount|spender/.test(normalized)) {
+    return { code: 'INSUFFICIENT_ALLOWANCE', actionableMessage: 'Approve the route contract for the required amount, then refresh the quote.', retryable: true };
+  }
+  if (/balance|funds|insufficient.*(balance|amount)/.test(normalized)) {
+    return { code: 'INSUFFICIENT_BALANCE', actionableMessage: 'Fund the source account or reduce the transfer amount.', retryable: true };
+  }
+  if (/liquidity|reserve|pool/.test(normalized)) {
+    return { code: 'INSUFFICIENT_LIQUIDITY', actionableMessage: 'Choose another route or reduce the transfer amount.', retryable: false };
+  }
+  if (/slippage|minimum received|min output|amountout|amount out|too.?little.?received/.test(normalized)) {
+    return { code: 'SLIPPAGE_EXCEEDED', actionableMessage: 'Refresh the quote and verify the minimum received amount.', retryable: true };
+  }
+  if (/expired|valid until|quote.*old/.test(normalized)) {
+    return { code: 'EXPIRED_QUOTE', actionableMessage: 'Refresh the expired quote before execution.', retryable: true };
+  }
+  if (normalized) {
+    return { code: 'CONTRACT_REVERT', actionableMessage: 'The contract rejected the route; refresh and preflight execution before retrying.', retryable: false };
+  }
+  return { code: 'UNKNOWN_SIMULATION_ERROR', actionableMessage: 'Simulation failed without a revert reason; do not execute this route.', retryable: false };
 }
