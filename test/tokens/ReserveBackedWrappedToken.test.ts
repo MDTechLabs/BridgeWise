@@ -45,4 +45,20 @@ describe("ReserveBackedWrappedToken", () => {
     await token.connect(vault).burnFrom(user.address, 40n);
     expect(await token.reconcile()).to.deep.equal([60n, 0n, 60n, true]);
   });
+
+  it("counts and mints a repeated proof once", async () => {
+    const { token, vault, user } = await deploy();
+    await token.recordFinalizedDeposit(txHash, 1n, 100n, 1_000n, 1_064n);
+    const id = await token.depositIdOf(txHash, 1n);
+    await expect(token.recordFinalizedDeposit(txHash, 1n, 100n, 1_000n, 2_000n))
+      .to.be.revertedWithCustomError(token, "DepositAlreadyRecorded")
+      .withArgs(id);
+
+    await token.connect(vault).mintForDeposit(id, user.address);
+    await expect(token.connect(vault).mintForDeposit(id, user.address))
+      .to.be.revertedWithCustomError(token, "NothingToMint");
+    await expect(token.recordFinalizedDeposit(txHash, 1n, 100n, 1_000n, 2_000n))
+      .to.be.revertedWithCustomError(token, "DepositAlreadyRecorded");
+    expect(await token.totalSupply()).to.equal(100n);
+  });
 });

@@ -22,6 +22,8 @@ contract ReserveBackedWrappedToken is BridgeWrappedToken {
     /// @notice Recorded deposits that have not been minted yet.
     mapping(bytes32 => uint256) public pendingDeposit;
     uint256 public totalPending;
+    /// @notice Never cleared, so a resubmitted proof cannot be counted again.
+    mapping(bytes32 => bool) public recordedDeposits;
 
     event MinConfirmationsSet(uint256 minConfirmations);
     event DepositRecorded(bytes32 indexed depositId, uint256 amount);
@@ -32,6 +34,7 @@ contract ReserveBackedWrappedToken is BridgeWrappedToken {
     error ZeroAmount();
     error DepositNotFinalized(uint256 depositBlock, uint256 sourceHead);
     error NothingToMint(bytes32 depositId);
+    error DepositAlreadyRecorded(bytes32 depositId);
 
     constructor(
         string memory name_,
@@ -83,7 +86,9 @@ contract ReserveBackedWrappedToken is BridgeWrappedToken {
             revert DepositNotFinalized(depositBlock, sourceHead);
         }
         depositId = depositIdOf(txHash, logIndex);
-        pendingDeposit[depositId] += amount;
+        if (recordedDeposits[depositId]) revert DepositAlreadyRecorded(depositId);
+        recordedDeposits[depositId] = true;
+        pendingDeposit[depositId] = amount;
         totalPending += amount;
         provenReserve += amount;
         emit DepositRecorded(depositId, amount);
