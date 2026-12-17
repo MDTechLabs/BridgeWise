@@ -16,3 +16,26 @@ pnpm exec hardhat --config scripts/hardhat.escrow-conservation.config.ts test te
 Residual risk: `GasEscrow.executeWithGasEscrow` still lets any caller direct an
 external call from the contract. It holds native balance only, and the call
 carries no value.
+
+## Liabilities and liquidity
+
+Per token, `liabilities = totalEntitlements + totalObligations`, and the
+contract should always hold at least that much. `liquidityPosition(token)`
+returns the balance, the liabilities, and either the available surplus or the
+shortfall. Obligations can only be reserved from the available surplus.
+
+Supported tokens deliver exactly the amount requested; fee-on-transfer tokens
+are rejected at deposit. Amounts are the token's base units, with no decimal
+conversion and so no rounding.
+
+## Reconciliation
+
+1. For each escrowed token, read `liquidityPosition(token)`.
+2. Rebuild entitlements from `TokensEscrowed` minus `TokensClaimed`, and
+   obligations from `ObligationsUpdated`. Both must match the contract.
+3. A non-zero `shortfall` means the token changed the balance itself (rebase,
+   seizure). `emergencyWithdraw` reverts in that state. Pause new deposits of
+   that token and fund the shortfall before reopening.
+4. A surplus is unencumbered and may be withdrawn after it has been explained.
+
+Claims are paid first come, first served during a shortfall.

@@ -94,6 +94,12 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
     /// @notice Thrown when an obligation release exceeds the reserved obligations.
     error InsufficientObligations(address token, uint256 requested, uint256 reserved);
 
+    /// @notice Thrown when the received amount differs from the amount requested.
+    error UnsupportedToken(address token, uint256 expected, uint256 received);
+
+    /// @notice Thrown when reserving more than the unencumbered balance.
+    error InsufficientLiquidity(address token, uint256 requested, uint256 available);
+
     /// @param admin Address granted ownership.
     constructor(address admin) Ownable(admin) {}
 
@@ -108,12 +114,16 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
         address recipient,
         address token,
         uint256 amount
-    ) external onlyOwner {
+    ) external onlyOwner nonReentrant {
         if (escrows[messageId].amount > 0) revert AlreadyEscrowed(messageId);
         // Only the recipient can claim, so a zero recipient would lock the funds.
         if (recipient == address(0)) revert ZeroAddress();
 
+        // A liability is recorded only if the tokens behind it actually arrived.
+        uint256 balanceBefore = IERC20(token).balanceOf(address(this));
         IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
+        uint256 received = IERC20(token).balanceOf(address(this)) - balanceBefore;
+        if (received != amount) revert UnsupportedToken(token, amount, received);
 
         escrows[messageId] = EscrowEntry({
             amount: amount,
@@ -142,15 +152,8 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
         address token = entry.token;
         address rec = entry.recipient;
 
-        if (totalEntitlements[token] >= amount) {
-            totalEntitlements[token] -= amount;
-        } else {
-            totalEntitlements[token] = 0;
-        }
-
-        if (rec != address(0) && claimable[rec][token] >= amount) {
-            claimable[rec][token] -= amount;
-        }
+        totalEntitlements[token] -= amount;
+        claimable[rec][token] -= amount;
 
         IERC20(token).safeTransfer(msg.sender, amount);
 
@@ -165,6 +168,9 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
     function reserveObligations(address token, uint256 amount) external onlyOwner {
         if (token == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
+
+        (, , uint256 available, ) = liquidityPosition(token);
+        if (amount > available) revert InsufficientLiquidity(token, amount, available);
 
         uint256 previous = totalObligations[token];
         totalObligations[token] = previous + amount;
@@ -229,13 +235,21 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
         return claimable[recipient][token];
     }
 
+    /// @notice Balance held, what is owed from it, and the difference either way.
+    /// @dev `available` and `shortfall` are never both non-zero.
+    function liquidityPosition(
+        address token
+    ) public view returns (uint256 held, uint256 liabilities, uint256 available, uint256 shortfall) {
+        held = IERC20(token).balanceOf(address(this));
+        liabilities = totalEntitlements[token] + totalObligations[token];
+        if (held >= liabilities) available = held - liabilities;
+        else shortfall = liabilities - held;
+    }
+
     /// @notice Get unencumbered surplus available for emergency withdrawal.
     /// @dev Surplus excludes both user entitlements and reserved outstanding obligations.
-    function getAvailableSurplus(address token) external view returns (uint256) {
-        uint256 held = IERC20(token).balanceOf(address(this));
-        uint256 protectedReserve = totalEntitlements[token] + totalObligations[token];
-        if (held <= protectedReserve) return 0;
-        return held - protectedReserve;
+    function getAvailableSurplus(address token) external view returns (uint256 available) {
+        (, , available, ) = liquidityPosition(token);
     }
 
     /// @notice Get all escrowed message IDs for a recipient.

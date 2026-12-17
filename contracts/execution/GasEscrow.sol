@@ -54,6 +54,8 @@ contract GasEscrow {
         require(availableBalance() >= amount, "GasEscrow: insufficient available balance");
         RefundObligation storage obligation = refundObligations[refundAddress];
         require(!obligation.claimed && !obligation.released, "GasEscrow: obligation already settled");
+        // Overwriting a live obligation would leave its amount reserved forever.
+        require(obligation.amount == 0, "GasEscrow: obligation already active");
         obligation.amount = amount;
         obligation.expiresAt = expiresAt;
         obligation.claimed = false;
