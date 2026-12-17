@@ -73,7 +73,6 @@ export const NATIVE_SENTINELS: readonly string[] = [
   "0x0000000000000000000000000000000000000000",
   "native",
 ];
-=======
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
 
@@ -111,7 +110,6 @@ export class TokenRegistry {
   private readonly tokens: Map<string, TokenMetadata> = new Map();
   /** canonical symbol -> wrapped-native symbol, per chain. */
   private readonly wrappedNative: Map<number, Map<string, string>> = new Map();
-=======
 
   // ─── Registration ──────────────────────────────────────────────────────
 

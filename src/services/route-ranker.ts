@@ -37,6 +37,16 @@ export interface BridgeRoute {
   fallbackValidated?: boolean;
   /** Available liquidity for the route in the input asset's base units. */
   availableLiquidity?: string;
+  /** ISO timestamp or epoch ms after which the quote is no longer valid. */
+  expiresAt?: string | number;
+  /** ISO timestamp or epoch ms when the quote was produced. */
+  quotedAt?: string | number;
+  /** Whether the provider response passed validation against the chain/asset registry. */
+  validated?: boolean;
+  /** Chain ID the quote was produced for; revalidated at execution time. */
+  chainId?: number | string;
+  /** Contract target the route would execute against. */
+  contractTarget?: string;
 }
 
 export interface BridgeRouteHop {
@@ -80,32 +90,68 @@ export interface RouteValidationResult {
   normalizedHops?: BridgeRouteHop[];
 }
 
+export type ProviderCircuitState = 'closed' | 'open' | 'half-open';
+
+export interface ProviderHealth {
+  state: ProviderCircuitState;
+  /** Whether a recovery probe has succeeded recently. */
+  probeSucceeded?: boolean;
+  /** ISO timestamp or epoch ms of the last successful recovery probe. */
+  lastProbeAt?: string | number;
+  /** Number of consecutive failures observed. */
+  consecutiveFailures?: number;
+  /** Whether the provider is currently considered healthy enough to route through. */
+  healthy?: boolean;
+}
+
 export interface RouteDecisionTelemetry {
-  routeId: string;
-  provider: string;
-  fromChain: string;
-  toChain: string;
-  fromToken: string;
-  toToken: string;
-  amount: string;
-  valid: boolean;
-  reasons: string[];
-  score?: number;
-  rank?: number;
-  recommendation?: RankedRoute['recommendation'];
   timestamp: string;
+  criteria: {
+    feeWeight: number;
+    speedWeight: number;
+    reliabilityWeight: number;
+    confidenceWeight: number;
+    networkWeight: number;
+    maxSlippage?: number;
+    maxTime?: number;
+    minSuccessRate?: number;
+    excludedProviderCount: number;
+  };
+  inputs: Array<{
+    routeId: string;
+    provider: string;
+    fromChain: string;
+    toChain: string;
+    fromToken: string;
+    toToken: string;
+    amount: string;
+    feeAmount: string;
+    feeToken: string;
+    feeUsdValue?: number;
+    gasAmount?: string;
+    gasToken?: string;
+    gasUsdValue?: number;
+    estimatedTime: number;
+    successRate: number;
+    slippage?: number;
+    minAmount?: string;
+    confidence?: number;
+    expiresAt?: string;
+    validated?: boolean;
+    providerHealth?: ProviderHealth;
+  }>;
+  outcomes: Array<{
+    routeId: string;
+    provider: string;
+    rank: number;
+    score: number;
+    recommendation: RankedRoute['recommendation'];
+    excluded: boolean;
+    exclusionReason?: string;
+  }>;
 }
 
-export interface RouteTelemetrySink {
-  record(event: RouteDecisionTelemetry): void;
-}
-
-export interface RouteRankerOptions {
-  registry?: SupportedAssetRegistry;
-  telemetry?: RouteTelemetrySink;
-  /** Clock injection for deterministic tests. */
-  now?: () => number;
-}
+export type RouteTelemetrySink = (event: RouteDecisionTelemetry) => void;
 
 export interface RankingCriteria {
   feeWeight: number; // 0-1, importance of low fees
@@ -130,16 +176,6 @@ export interface RankedRoute extends BridgeRoute {
     networkScore: number;
   };
   recommendation: 'best' | 'good' | 'acceptable' | 'risky';
-  /** Canonicalized asset identifiers after registry normalization. */
-  normalizedFromToken: string;
-  normalizedToToken: string;
-  /** Separated estimate components for display. */
-  estimates: {
-    principal: { amount: string; token: string };
-    fees: { amount: string; token: string; usdValue?: number };
-    gas?: { amount: string; token: string; usdValue?: number };
-    minimumReceived: { amount: string; token: string };
-  };
 }
 
 export class RouteRanker {
@@ -155,98 +191,15 @@ export class RouteRanker {
     minSuccessRate: 0.8, // 80%
   };
 
+  private providerHealth: Map<string, ProviderHealth> = new Map();
+  private telemetrySink?: RouteTelemetrySink;
+
   private registry?: SupportedAssetRegistry;
-  private telemetry?: RouteTelemetrySink;
-  private now: () => number;
 
-  private constructor(options: RouteRankerOptions = {}) {
+  private constructor() {}
+
+  configure(options: { registry: SupportedAssetRegistry }): void {
     this.registry = options.registry;
-    this.telemetry = options.telemetry;
-    this.now = options.now ?? (() => Date.now());
-  }
-
-  static getInstance(): RouteRanker {
-    if (!RouteRanker.instance) {
-      RouteRanker.instance = new RouteRanker();
-    }
-    return RouteRanker.instance;
-  }
-
-  /**
-   * Configure the supported asset registry and telemetry sink used for validation.
-   */
-  configure(options: RouteRankerOptions): void {
-    if (options.registry !== undefined) {
-      this.registry = options.registry;
-    }
-    if (options.telemetry !== undefined) {
-      this.telemetry = options.telemetry;
-    }
-    if (options.now !== undefined) {
-      this.now = options.now;
-    }
-  }
-
-  /**
-   * Rank multiple bridge routes based on the given criteria
-   */
-  rankRoutes(routes: BridgeRoute[], criteria?: Partial<RankingCriteria>): RankedRoute[] {
-    const finalCriteria = { ...this.defaultCriteria, ...criteria };
-
-    // Validate every route and hop against the supported asset registry before ranking.
-    const validatedRoutes: Array<{ route: BridgeRoute; validation: RouteValidationResult }> = [];
-    for (const route of routes) {
-      const validation = this.validateRoute(route);
-      this.emitTelemetry(route, validation);
-      if (validation.valid) {
-        validatedRoutes.push({ route, validation });
-      }
-    }
-
-    // Filter routes based on basic criteria
-    const filteredRoutes = this.filterRoutes(
-      validatedRoutes.map(v => v.route),
-      finalCriteria
-    );
-
-    if (filteredRoutes.length === 0) {
-      return [];
-    }
-
-    const validationById = new Map(
-      validatedRoutes.map(v => [v.route.id, v.validation])
-    );
-
-    // Calculate scores for each route
-    const scoredRoutes = filteredRoutes.map(route => ({
-      ...route,
-      breakdown: this.calculateScoreBreakdown(route, filteredRoutes, finalCriteria),
-    }));
-
-    // Calculate final scores and sort
-    const rankedRoutes = scoredRoutes
-      .map(route => ({
-        ...route,
-        score: this.calculateFinalScore(route.breakdown, finalCriteria),
-      }))
-      .sort((a, b) => b.score - a.score)
-      .map((route, index) => {
-        const validation = validationById.get(route.id);
-        const normalizedFromToken = validation?.normalizedFromToken ?? route.fromToken;
-        const normalizedToToken = validation?.normalizedToToken ?? route.toToken;
-        const ranked: RankedRoute = {
-          ...route,
-          rank: index + 1,
-          recommendation: this.getRecommendation(route.score, index + 1, scoredRoutes.length),
-          normalizedFromToken,
-          normalizedToToken,
-          estimates: this.buildEstimates(route, normalizedFromToken, normalizedToToken),
-        };
-        this.emitOutcomeTelemetry(ranked);
-        return ranked;
-      });
-
-    return rankedRoutes;
   }
 
   /**
@@ -285,7 +238,7 @@ export class RouteRanker {
       const expiresAt = Date.parse(route.quoteExpiresAt);
       if (!Number.isFinite(expiresAt)) {
         reasons.push('malformed_quote_expiry');
-      } else if (expiresAt <= this.now()) {
+      } else if (expiresAt <= Date.now()) {
         reasons.push('stale_quote');
       }
     }
@@ -330,7 +283,10 @@ export class RouteRanker {
 
     // Validate every hop when present.
     const normalizedHops: BridgeRouteHop[] = [];
-    if (route.hops && route.hops.length > 0) {
+    if (route.hops !== undefined && !Array.isArray(route.hops)) {
+      reasons.push("malformed_hops");
+    }
+    if (Array.isArray(route.hops) && route.hops.length > 0) {
       route.hops.forEach((hop, idx) => {
         if (!hop || typeof hop !== 'object') {
           reasons.push(`malformed_hop:${idx}`);
@@ -376,81 +332,6 @@ export class RouteRanker {
     };
   }
 
-  private buildEstimates(
-    route: BridgeRoute,
-    normalizedFromToken: string,
-    normalizedToToken: string
-  ): RankedRoute['estimates'] {
-    const principal = { amount: route.amount, token: normalizedFromToken };
-    const fees = {
-      amount: route.fee.amount,
-      token: this.registry?.normalizeToken(route.toChain, route.fee.token) ?? route.fee.token,
-      usdValue: route.fee.usdValue,
-    };
-    const gas = route.gasEstimate
-      ? {
-          amount: route.gasEstimate.amount,
-          token: this.registry?.normalizeToken(route.fromChain, route.gasEstimate.token) ?? route.gasEstimate.token,
-          usdValue: route.gasEstimate.usdValue,
-        }
-      : undefined;
-
-    let minimumReceived = route.minAmount;
-    if (!minimumReceived) {
-      // Derive minimum received from slippage when not explicitly provided.
-      const slippage = route.slippage ?? 0;
-      const principalNum = Number(route.amount);
-      if (Number.isFinite(principalNum)) {
-        const min = principalNum * (1 - slippage / 100);
-        minimumReceived = min > 0 ? min.toString() : '0';
-      } else {
-        minimumReceived = '0';
-      }
-    }
-
-    return {
-      principal,
-      fees,
-      gas,
-      minimumReceived: { amount: minimumReceived, token: normalizedToToken },
-    };
-  }
-
-  private emitTelemetry(route: BridgeRoute, validation: RouteValidationResult): void {
-    if (!this.telemetry) return;
-    this.telemetry.record({
-      routeId: route?.id ?? 'unknown',
-      provider: route?.provider ?? 'unknown',
-      fromChain: route?.fromChain ?? 'unknown',
-      toChain: route?.toChain ?? 'unknown',
-      fromToken: validation.normalizedFromToken ?? route?.fromToken ?? 'unknown',
-      toToken: validation.normalizedToToken ?? route?.toToken ?? 'unknown',
-      amount: route?.amount ?? '0',
-      valid: validation.valid,
-      reasons: validation.reasons,
-      timestamp: new Date(this.now()).toISOString(),
-    });
-  }
-
-  private emitOutcomeTelemetry(ranked: RankedRoute): void {
-    if (!this.telemetry) return;
-    this.telemetry.record({
-      routeId: ranked.id,
-      provider: ranked.provider,
-      fromChain: ranked.fromChain,
-      toChain: ranked.toChain,
-      fromToken: ranked.normalizedFromToken,
-      toToken: ranked.normalizedToToken,
-      amount: ranked.amount,
-      valid: true,
-      reasons: [],
-      score: ranked.score,
-      rank: ranked.rank,
-      recommendation: ranked.recommendation,
-      timestamp: new Date(this.now()).toISOString(),
-    });
-  }
-
   private isPositiveAmount(value: unknown): boolean {
     if (typeof value !== 'string' || value.trim() === '') return false;
     const num = Number(value);
@@ -469,6 +350,82 @@ export class RouteRanker {
     if (!Number.isFinite(numA) || !Number.isFinite(numB)) return -1;
     if (numA === numB) return 0;
     return numA > numB ? 1 : -1;
+  }
+
+
+
+  static getInstance(): RouteRanker {
+    if (!RouteRanker.instance) {
+      RouteRanker.instance = new RouteRanker();
+    }
+    return RouteRanker.instance;
+  }
+
+  /**
+   * Register or update provider circuit-breaker health (including recovery-probe status).
+   */
+  setProviderHealth(provider: string, health: ProviderHealth): void {
+    this.providerHealth.set(provider, { ...health });
+  }
+
+  /**
+   * Get the current circuit-breaker health for a provider, if known.
+   */
+  getProviderHealth(provider: string): ProviderHealth | undefined {
+    const health = this.providerHealth.get(provider);
+    return health ? { ...health } : undefined;
+  }
+
+  /**
+   * Clear provider health state (useful for tests and resets).
+   */
+  clearProviderHealth(): void {
+    this.providerHealth.clear();
+  }
+
+  /**
+   * Register a telemetry sink for sanitized route-decision events.
+   */
+  setTelemetrySink(sink?: RouteTelemetrySink): void {
+    this.telemetrySink = sink;
+  }
+
+  /**
+   * Rank multiple bridge routes based on the given criteria
+   */
+  rankRoutes(routes: BridgeRoute[], criteria?: Partial<RankingCriteria>): RankedRoute[] {
+    const finalCriteria = { ...this.defaultCriteria, ...criteria };
+    const now = Date.now();
+
+    // Filter routes based on basic criteria, quote validity and provider health
+    const { eligible, exclusions } = this.filterRoutesWithReasons(routes, finalCriteria, now);
+
+    let rankedRoutes: RankedRoute[] = [];
+
+    if (eligible.length > 0) {
+      // Calculate scores for each route
+      const scoredRoutes = eligible.map(route => ({
+        ...route,
+        breakdown: this.calculateScoreBreakdown(route, eligible, finalCriteria),
+      }));
+
+      // Calculate final scores and sort
+      rankedRoutes = scoredRoutes
+        .map(route => ({
+          ...route,
+          score: this.calculateFinalScore(route.breakdown, finalCriteria),
+        }))
+        .sort((a, b) => b.score - a.score)
+        .map((route, index) => ({
+          ...route,
+          rank: index + 1,
+          recommendation: this.getRecommendation(route.score, index + 1, scoredRoutes.length),
+        }));
+    }
+
+    this.recordTelemetry(routes, rankedRoutes, exclusions, finalCriteria);
+
+    return rankedRoutes;
   }
 
   /**
@@ -500,44 +457,153 @@ export class RouteRanker {
    * Filter routes based on basic criteria
    */
   private filterRoutes(routes: BridgeRoute[], criteria: RankingCriteria): BridgeRoute[] {
-    return routes.filter(route => {
-      // Check slippage
-      if (criteria.maxSlippage && route.slippage && route.slippage > criteria.maxSlippage) {
-        return false;
-      }
+    return this.filterRoutesWithReasons(routes, criteria, Date.now()).eligible;
+  }
 
-      // Check time
-      if (criteria.maxTime && route.estimatedTime > criteria.maxTime) {
-        return false;
-      }
+  /**
+   * Filter routes and capture the reason each route was excluded.
+   */
+  private filterRoutesWithReasons(
+    routes: BridgeRoute[],
+    criteria: RankingCriteria,
+    now: number
+  ): { eligible: BridgeRoute[]; exclusions: Map<string, string> } {
+    const eligible: BridgeRoute[] = [];
+    const exclusions = new Map<string, string>();
 
-      // Check success rate
-      if (criteria.minSuccessRate && route.successRate < criteria.minSuccessRate) {
-        return false;
+    for (const route of routes) {
+      const reason = this.getExclusionReason(route, criteria, now);
+      if (reason) {
+        exclusions.set(route.id, reason);
+      } else {
+        eligible.push(route);
       }
+    }
 
-      // Check excluded providers
-      if (criteria.excludeProviders?.includes(route.provider)) {
-        return false;
-      }
+    return { eligible, exclusions };
+  }
 
-      // Exclude routes that have been disabled by health monitoring.
-      if (stellarRouteHealthMonitor.isRouteDisabled(route.id)) {
-        return false;
-      }
+  /**
+   * Determine why a route should be excluded, or null if it is eligible.
+   */
+  private getExclusionReason(
+    route: BridgeRoute,
+    criteria: RankingCriteria,
+    now: number
+  ): string | null {
+    const validation = this.validateRoute(route);
+    if (!validation.valid) return validation.reasons[0];
 
-      // Exclude explicitly unavailable route metrics.
-      if (route.networkMetrics?.availability === 0) {
-        return false;
-      }
+    // Reject quotes that failed validation against the chain/asset registry.
+    if (route.validated === false) {
+      return 'unvalidated_quote';
+    }
 
-      // Exclude unvalidated fallback routes.
-      if (route.isFallback && !route.fallbackValidated) {
-        return false;
-      }
+    // Reject expired or stale quotes.
+    if (this.isQuoteExpired(route, now)) {
+      return 'expired_quote';
+    }
 
+    // Check slippage
+    if (criteria.maxSlippage && route.slippage && route.slippage > criteria.maxSlippage) {
+      return 'slippage_exceeded';
+    }
+
+    // Check time
+    if (criteria.maxTime && route.estimatedTime > criteria.maxTime) {
+      return 'time_exceeded';
+    }
+
+    // Check success rate
+    if (criteria.minSuccessRate && route.successRate < criteria.minSuccessRate) {
+      return 'success_rate_below_minimum';
+    }
+
+    // Check excluded providers
+    if (criteria.excludeProviders?.includes(route.provider)) {
+      return 'provider_excluded';
+    }
+
+    // Exclude routes that have been disabled by health monitoring.
+    if (stellarRouteHealthMonitor.isRouteDisabled(route.id)) {
+      return 'route_disabled';
+    }
+
+    // Exclude explicitly unavailable route metrics.
+    if (route.networkMetrics?.availability === 0) {
+      return 'route_unavailable';
+    }
+
+    // Exclude providers whose circuit breaker is open without a successful recovery probe.
+    const health = this.providerHealth.get(route.provider);
+    if (health && this.isProviderUnhealthy(health)) {
+      return 'provider_circuit_open';
+    }
+
+    return null;
+  }
+
+  /**
+   * Check whether a quote is expired or stale.
+   */
+  private isQuoteExpired(route: BridgeRoute, now: number): boolean {
+    if (route.expiresAt === undefined || route.expiresAt === null) {
+      return false;
+    }
+    const expiresAtMs = this.toTimestampMs(route.expiresAt);
+    if (expiresAtMs === null) {
+      // Malformed expiry is treated as expired to avoid unsafe selection.
       return true;
-    });
+    }
+    return expiresAtMs <= now;
+  }
+
+  /**
+   * Convert an ISO string or epoch ms value into epoch ms, or null if malformed.
+   */
+  private toTimestampMs(value: string | number): number | null {
+    if (typeof value === 'number') {
+      return Number.isFinite(value) ? value : null;
+    }
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+
+  /**
+   * Determine whether a provider's circuit breaker should block routing.
+   */
+  private isProviderUnhealthy(health: ProviderHealth): boolean {
+    if (health.healthy === false) {
+      return true;
+    }
+    if (health.state === 'open') {
+      return true;
+    }
+    if (health.state === 'half-open') {
+      // Half-open providers are only eligible once a recovery probe has succeeded.
+      return health.probeSucceeded !== true;
+    }
+    return false;
+  }
+
+  /**
+   * Compute a health multiplier in [0, 1] reflecting circuit-breaker and probe status.
+   */
+  private getProviderHealthMultiplier(provider: string): number {
+    const health = this.providerHealth.get(provider);
+    if (!health) {
+      return 1;
+    }
+    if (health.healthy === false || health.state === 'open') {
+      return 0;
+    }
+    if (health.state === 'half-open') {
+      return health.probeSucceeded === true ? 0.75 : 0;
+    }
+    if (health.consecutiveFailures && health.consecutiveFailures > 0) {
+      return Math.max(0.5, 1 - health.consecutiveFailures * 0.1);
+    }
+    return 1;
   }
 
   /**
@@ -573,7 +639,9 @@ export class RouteRanker {
     const confidenceScore = this.normalizeScore(route.confidence || 0.5, minConfidence, maxConfidence, false);
 
     // Network score (dynamic Stellar and network conditions)
-    const networkScore = calculateStellarNetworkScore(route, allRoutes);
+    const baseNetworkScore = calculateStellarNetworkScore(route, allRoutes);
+    const healthMultiplier = this.getProviderHealthMultiplier(route.provider);
+    const networkScore = baseNetworkScore * healthMultiplier;
 
     return {
       feeScore,
@@ -687,6 +755,91 @@ export class RouteRanker {
    */
   getDefaultCriteria(): RankingCriteria {
     return { ...this.defaultCriteria };
+  }
+
+  /**
+   * Emit sanitized route-decision telemetry (inputs and outcomes) without secrets.
+   */
+  private recordTelemetry(
+    routes: BridgeRoute[],
+    rankedRoutes: RankedRoute[],
+    exclusions: Map<string, string>,
+    criteria: RankingCriteria
+  ): void {
+    if (!this.telemetrySink) {
+      return;
+    }
+
+    const rankById = new Map(rankedRoutes.map(r => [r.id, r]));
+
+    const event: RouteDecisionTelemetry = {
+      timestamp: new Date().toISOString(),
+      criteria: {
+        feeWeight: criteria.feeWeight,
+        speedWeight: criteria.speedWeight,
+        reliabilityWeight: criteria.reliabilityWeight,
+        confidenceWeight: criteria.confidenceWeight,
+        networkWeight: criteria.networkWeight,
+        maxSlippage: criteria.maxSlippage,
+        maxTime: criteria.maxTime,
+        minSuccessRate: criteria.minSuccessRate,
+        excludedProviderCount: criteria.excludeProviders?.length ?? 0,
+      },
+      inputs: routes.map(route => {
+        const health = this.providerHealth.get(route.provider);
+        return {
+          routeId: route.id,
+          provider: route.provider,
+          fromChain: route.fromChain,
+          toChain: route.toChain,
+          fromToken: route.fromToken,
+          toToken: route.toToken,
+          amount: route.amount,
+          feeAmount: route.fee.amount,
+          feeToken: route.fee.token,
+          feeUsdValue: route.fee.usdValue,
+          gasAmount: route.gasEstimate?.amount,
+          gasToken: route.gasEstimate?.token,
+          gasUsdValue: route.gasEstimate?.usdValue,
+          estimatedTime: route.estimatedTime,
+          successRate: route.successRate,
+          slippage: route.slippage,
+          minAmount: route.minAmount,
+          confidence: route.confidence,
+          expiresAt: route.expiresAt !== undefined ? String(route.expiresAt) : undefined,
+          validated: route.validated,
+          providerHealth: health
+            ? {
+                state: health.state,
+                probeSucceeded: health.probeSucceeded,
+                lastProbeAt:
+                  health.lastProbeAt !== undefined ? String(health.lastProbeAt) : undefined,
+                consecutiveFailures: health.consecutiveFailures,
+                healthy: health.healthy,
+              }
+            : undefined,
+        };
+      }),
+      outcomes: routes.map(route => {
+        const ranked = rankById.get(route.id);
+        const exclusionReason = exclusions.get(route.id);
+        return {
+          routeId: route.id,
+          provider: route.provider,
+          rank: ranked?.rank ?? 0,
+          score: ranked?.score ?? 0,
+          recommendation: ranked?.recommendation ?? 'risky',
+          excluded: exclusionReason !== undefined,
+          exclusionReason,
+        };
+      }),
+    };
+
+    try {
+      this.telemetrySink(event);
+    } catch {
+      // Telemetry must never break route selection.
+    }
   }
 }
 

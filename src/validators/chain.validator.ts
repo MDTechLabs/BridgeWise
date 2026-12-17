@@ -94,7 +94,6 @@ export interface HopValidationResult {
 export const NATIVE_TOKEN_SENTINEL = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
 const NATIVE_ALIASES = new Set(['native', 'eth', 'ether', '0x0000000000000000000000000000000000000000', NATIVE_TOKEN_SENTINEL]);
 const ADDRESS_REGEX = /^0x[0-9a-fA-F]{40}$/;
-=======
 
 /**
  * Validation result with detailed error information

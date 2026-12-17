@@ -8,6 +8,13 @@ pragma solidity ^0.8.20;
 contract LiquidityRebalancer {
     uint256 public constant BPS = 10_000;
     uint256 public constant MAX_DATA_AGE = 1 hours;
+    uint256 public constant DEFAULT_RESERVATION_TTL = 30 minutes;
+
+    struct Reservation {
+        uint128 amount;
+        uint64 expiresAt;
+        bool active;
+    }
 
     mapping(uint256 => uint256) public chainData;
     mapping(uint256 => uint256) public lastUpdateTimestamp;
@@ -15,12 +22,24 @@ contract LiquidityRebalancer {
     uint256 public totalReserves;
     address public bridgeRouter;
     address public owner;
+    uint256 public reservationTtl = DEFAULT_RESERVATION_TTL;
+
+    mapping(bytes32 => Reservation) public reservations;
+    mapping(bytes32 => uint256) internal _reservationChain;
+    mapping(uint256 => uint256) public reservedByChain;
+    uint256 public totalReserved;
+=======
 
     event ChainConfigured(uint256 indexed chainId, uint32 targetRatioBps, uint32 imbalanceBoundBps);
     event ReserveUpdated(uint256 indexed chainId, uint128 oldReserve, uint128 newReserve);
     event ImbalanceDetected(uint256 indexed chainId, uint256 currentRatioBps, uint32 targetRatioBps, uint256 skewBps);
     event RebalanceRequested(uint256 indexed fromChain, uint256 indexed toChain, uint128 amount, bool success);
     event StaleDataRejected(uint256 indexed chainId, uint256 age);
+    event BridgeRouterUpdated(address indexed oldRouter, address indexed newRouter);
+    event ReservationTtlUpdated(uint256 oldTtl, uint256 newTtl);
+    event LiquidityReserved(bytes32 indexed reservationId, uint256 indexed chainId, uint128 amount, uint64 expiresAt);
+    event ReservationReleased(bytes32 indexed reservationId, uint256 indexed chainId, uint128 amount, bool expired);
+    event ReservationExpired(bytes32 indexed reservationId, uint256 indexed chainId, uint128 amount);
 
     error Unauthorized();
     error InvalidTargetRatio();
@@ -32,6 +51,12 @@ contract LiquidityRebalancer {
     error LengthMismatch();
     error ZeroAmount();
     error StaleData(uint256 chainId, uint256 age);
+    error InvalidReservationTtl();
+    error ReservationAlreadyExists(bytes32 reservationId);
+    error ReservationNotFound(bytes32 reservationId);
+    error ReservationNotExpired(bytes32 reservationId);
+    error InsufficientFreeLiquidity(uint256 chainId, uint256 freeLiquidity, uint256 required);
+=======
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert Unauthorized();
@@ -75,8 +100,69 @@ contract LiquidityRebalancer {
 
     function setBridgeRouter(address router_) external onlyOwner {
         if (router_ == address(0)) revert InvalidRouter();
+        address oldRouter = bridgeRouter;
         bridgeRouter = router_;
+        emit BridgeRouterUpdated(oldRouter, router_);
     }
+
+    function setReservationTtl(uint256 newTtl) external onlyOwner {
+        if (newTtl == 0 || newTtl > MAX_DATA_AGE) revert InvalidReservationTtl();
+        uint256 oldTtl = reservationTtl;
+        reservationTtl = newTtl;
+        emit ReservationTtlUpdated(oldTtl, newTtl);
+    }
+
+    function reserveLiquidity(bytes32 reservationId, uint256 chainId, uint128 amount) external onlyOwner {
+        if (amount == 0) revert ZeroAmount();
+        if (!_isActive(chainId)) revert ChainNotActive(chainId);
+        if (reservations[reservationId].active) revert ReservationAlreadyExists(reservationId);
+
+        uint256 free = freeLiquidity(chainId);
+        if (free < amount) revert InsufficientFreeLiquidity(chainId, free, amount);
+
+        uint64 expiresAt = uint64(block.timestamp + reservationTtl);
+        reservations[reservationId] = Reservation({amount: amount, expiresAt: expiresAt, active: true});
+        _reservationChain[reservationId] = chainId;
+        reservedByChain[chainId] += amount;
+        totalReserved += amount;
+=======
+
+        emit LiquidityReserved(reservationId, chainId, amount, expiresAt);
+    }
+
+    function releaseReservation(bytes32 reservationId) external onlyOwner {
+        Reservation memory r = reservations[reservationId];
+        if (!r.active) revert ReservationNotFound(reservationId);
+
+        uint256 chainId = _reservationChain[reservationId];
+        _releaseReservation(reservationId, chainId, r.amount, false);
+    }
+
+    function expireReservation(bytes32 reservationId) external {
+        Reservation memory r = reservations[reservationId];
+        if (!r.active) revert ReservationNotFound(reservationId);
+        if (block.timestamp < r.expiresAt) revert ReservationNotExpired(reservationId);
+
+        uint256 chainId = _reservationChain[reservationId];
+        _releaseReservation(reservationId, chainId, r.amount, true);
+        emit ReservationExpired(reservationId, chainId, r.amount);
+    }
+
+    function freeLiquidity(uint256 chainId) public view returns (uint256) {
+        uint128 reserve = _reserveOf(chainId);
+        uint256 reserved = reservedByChain[chainId];
+        return reserve > reserved ? uint256(reserve) - reserved : 0;
+    }
+
+    function outstandingObligations(uint256 chainId) external view returns (uint256) {
+        return reservedByChain[chainId];
+    }
+
+    function isReservationExpired(bytes32 reservationId) external view returns (bool) {
+        Reservation memory r = reservations[reservationId];
+        return r.active && block.timestamp >= r.expiresAt;
+    }
+=======
 
     function updateReserve(uint256 chainId, uint128 newReserve) external onlyOwner {
         if (!_isActive(chainId)) revert ChainNotActive(chainId);
@@ -188,10 +274,12 @@ contract LiquidityRebalancer {
             revert StaleData(fromChain, block.timestamp - lastUpdateTimestamp[fromChain]);
         }
 
+        _ensureFreeLiquidity(fromChain, amount);
         _moveLiquidity(fromChain, toChain, amount);
         success = _dispatchRebalanceRequest(fromChain, toChain, amount);
         emit RebalanceRequested(fromChain, toChain, amount, success);
     }
+=======
 
     function executeRebalanceBatch(uint256[] calldata fromChains, uint256[] calldata toChains, uint128[] calldata amounts) external returns (bool[] memory results) {
         uint256 len = fromChains.length;
@@ -211,8 +299,10 @@ contract LiquidityRebalancer {
                 revert StaleData(fromChain, block.timestamp - lastUpdateTimestamp[fromChain]);
             }
 
+            _ensureFreeLiquidity(fromChain, amount);
             _moveLiquidity(fromChain, toChain, amount);
             bool ok = _dispatchRebalanceRequest(fromChain, toChain, amount);
+=======
             results[i] = ok;
             emit RebalanceRequested(fromChain, toChain, amount, ok);
 
@@ -227,6 +317,27 @@ contract LiquidityRebalancer {
             active := and(shr(192, sload(keccak256(0x00, 0x40))), 0x1)
         }
     }
+
+    function _reserveOf(uint256 chainId) internal view returns (uint128 reserve) {
+        assembly {
+            mstore(0x00, chainId)
+            mstore(0x20, chainData.slot)
+            reserve := and(sload(keccak256(0x00, 0x40)), 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF)
+        }
+    }
+
+    function _ensureFreeLiquidity(uint256 fromChain, uint128 amount) internal view {
+        uint256 free = freeLiquidity(fromChain);
+        if (free < amount) revert InsufficientFreeLiquidity(fromChain, free, amount);
+    }
+
+    function _releaseReservation(bytes32 reservationId, uint256 chainId, uint128 amount, bool expired) internal {
+        reservations[reservationId].active = false;
+        reservedByChain[chainId] -= amount;
+        totalReserved -= amount;
+        emit ReservationReleased(reservationId, chainId, amount, expired);
+    }
+=======
 
     function _moveLiquidity(uint256 fromChain, uint256 toChain, uint128 amount) internal {
         if (!_isActive(fromChain)) revert ChainNotActive(fromChain);

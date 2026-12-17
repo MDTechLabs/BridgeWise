@@ -25,6 +25,15 @@ export interface AccountingReport {
   };
 }
 
+export interface LiquidityReservation {
+  id: string;
+  amount: number;
+  createdAt: number;
+  expiresAt: number;
+  released?: boolean;
+  releasedAt?: number;
+}
+
 export interface BridgeState {
   sourceChain: string;
   targetChain: string;
@@ -33,6 +42,14 @@ export interface BridgeState {
   mintedAmount: number;
   burnedAmount: number;
   releasedAmount: number;
+  /** Total liquidity available for withdrawals (excludes reserved funds) */
+  availableLiquidity?: number;
+  /** Total outstanding transfer obligations that must remain backed */
+  outstandingObligations?: number;
+  /** Active liquidity reservations backing pending transfers */
+  reservations?: LiquidityReservation[];
+  /** Reference timestamp used to evaluate reservation expiry (defaults to now) */
+  asOf?: number;
 }
 
 export class AccountingInvariantReportService {
@@ -102,6 +119,100 @@ export class AccountingInvariantReportService {
   }
 
   /**
+   * Check that available liquidity covers outstanding transfer obligations.
+   * Withdrawals must never consume reserves backing pending user liabilities.
+   */
+  private checkOutstandingObligationInvariant(bridge: BridgeState): InvariantCheck {
+    const available = bridge.availableLiquidity ?? 0;
+    const obligations = bridge.outstandingObligations ?? 0;
+    const tolerance = 0.0001;
+    const passed = available + tolerance >= obligations;
+
+    return {
+      name: 'Outstanding Obligation Coverage',
+      passed,
+      value: available,
+      expected: obligations,
+      tolerance,
+      message: passed
+        ? 'Available liquidity covers outstanding transfer obligations'
+        : `Liquidity shortfall: available=${available}, outstandingObligations=${obligations}`,
+    };
+  }
+
+  /**
+   * Check that no active reservation has expired without being released.
+   * Stale reservations indicate a missed expiry/release path.
+   */
+  private checkReservationExpiryInvariant(bridge: BridgeState): InvariantCheck {
+    const asOf = bridge.asOf ?? Date.now();
+    const reservations = bridge.reservations ?? [];
+    const stale = reservations.filter(
+      (r) => !r.released && r.expiresAt <= asOf,
+    );
+    const passed = stale.length === 0;
+
+    return {
+      name: 'Reservation Expiry',
+      passed,
+      value: stale.length,
+      expected: 0,
+      message: passed
+        ? 'No stale (expired but unreleased) reservations'
+        : `Stale reservations detected: ${stale.map((r) => r.id).join(', ')}`,
+    };
+  }
+
+  /**
+   * Check that active reservations do not exceed available liquidity,
+   * ensuring reserved funds are separately accounted from free liquidity.
+   */
+  private checkReservationAccountingInvariant(bridge: BridgeState): InvariantCheck {
+    const asOf = bridge.asOf ?? Date.now();
+    const reservations = bridge.reservations ?? [];
+    const activeReserved = reservations
+      .filter((r) => !r.released && r.expiresAt > asOf)
+      .reduce((sum, r) => sum + r.amount, 0);
+    const available = bridge.availableLiquidity ?? 0;
+    const tolerance = 0.0001;
+    const passed = activeReserved <= available + tolerance;
+
+    return {
+      name: 'Reservation Accounting',
+      passed,
+      value: activeReserved,
+      expected: available,
+      tolerance,
+      message: passed
+        ? 'Active reservations are within available liquidity'
+        : `Reservations exceed available liquidity: reserved=${activeReserved}, available=${available}`,
+    };
+  }
+
+  /**
+   * Check that a withdrawal guard would not breach outstanding obligations.
+   * Reports the maximum safe withdrawal amount for the bridge.
+   */
+  private checkWithdrawalGuardInvariant(bridge: BridgeState): InvariantCheck {
+    const available = bridge.availableLiquidity ?? 0;
+    const obligations = bridge.outstandingObligations ?? 0;
+    const tolerance = 0.0001;
+    const maxSafeWithdrawal = Math.max(0, available - obligations);
+    const passed = maxSafeWithdrawal >= 0 && available + tolerance >= obligations;
+
+    return {
+      name: 'Withdrawal Guard',
+      passed,
+      value: maxSafeWithdrawal,
+      expected: 0,
+      tolerance,
+      message: passed
+        ? `Withdrawals capped at ${maxSafeWithdrawal} to preserve obligations`
+        : `Withdrawal guard breached: available=${available}, obligations=${obligations}`,
+    };
+  }
+
+  /**
    * Generate daily accounting report for a set of bridges
    */
   generateReport(bridges: BridgeState[]): AccountingReport {
@@ -111,6 +222,10 @@ export class AccountingInvariantReportService {
       invariants.push(this.checkLockMintInvariant(bridge));
       invariants.push(this.checkBurnReleaseInvariant(bridge));
       invariants.push(this.checkNonNegativeInvariant(bridge));
+      invariants.push(this.checkOutstandingObligationInvariant(bridge));
+      invariants.push(this.checkReservationExpiryInvariant(bridge));
+      invariants.push(this.checkReservationAccountingInvariant(bridge));
+      invariants.push(this.checkWithdrawalGuardInvariant(bridge));
     }
 
     const passed = invariants.filter((inv) => inv.passed).length;

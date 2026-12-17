@@ -74,7 +74,6 @@ contract BridgeRoute is AccessControl {
     event AssetSupported(uint32 indexed chainId, address indexed token, bool supported);
     event WrappedNativeSet(uint32 indexed chainId, address indexed wrappedToken);
     event RouteValidated(bytes32 indexed routeId, uint256 hopCount, uint256 minimumReceived, uint256 validUntil);
-=======
 
     constructor(address admin) {
         if (admin == address(0)) revert ZeroAddress();

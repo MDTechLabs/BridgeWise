@@ -73,15 +73,17 @@ pub fn analyze(source: &str, file_path: &str) -> Vec<Finding> {
     for func in parse_functions(&clean) {
         let body = compact(&func.body);
         let header = compact(&func.header);
+        let lower_body: Vec<char> = body.to_ascii_lowercase().chars().collect();
 
-        if !mutates_validator_set(&func.name, &body) {
+        if !mutates_validator_set(&func.name, &lower_body) {
             continue;
         }
 
+        let guards = extract_guards(&body);
         let unchecked: Vec<String> = func
             .params
             .iter()
-            .filter(|p| !has_zero_check(p, &header, &body))
+            .filter(|p| !has_zero_check(p, &header, &body, &guards))
             .map(|p| p.name.clone())
             .collect();
 
@@ -317,30 +319,6 @@ fn parse_address_params(text: &str) -> Vec<Param> {
     let mut depth = 0i32;
     let mut current = String::new();
 
-    let push_current = |raw: &str, params: &mut Vec<Param>| {
-        let raw = raw.trim();
-        if raw.is_empty() {
-            return;
-        }
-        let tokens: Vec<&str> = raw.split_whitespace().collect();
-        let ty = tokens[0];
-        if !ty.starts_with("address") {
-            return;
-        }
-        let name = match tokens.last() {
-            // `function f(address)` — unnamed, nothing to reason about.
-            Some(n) if tokens.len() > 1 => n.trim_matches(|c: char| !is_ident_char(c)),
-            _ => return,
-        };
-        if name.is_empty() {
-            return;
-        }
-        params.push(Param {
-            name: name.to_string(),
-            is_array: raw.contains('['),
-        });
-    };
-
     for c in text.chars() {
         match c {
             '(' | '[' => {
@@ -352,15 +330,49 @@ fn parse_address_params(text: &str) -> Vec<Param> {
                 current.push(c);
             }
             ',' if depth == 0 => {
-                push_current(&current, &mut params);
+                if let Some(p) = parse_single_address_param(&current) {
+                    params.push(p);
+                }
                 current.clear();
             }
             _ => current.push(c),
         }
     }
-    push_current(&current, &mut params);
+
+    if let Some(p) = parse_single_address_param(&current) {
+        params.push(p);
+    }
 
     params
+}
+
+fn parse_single_address_param(raw: &str) -> Option<Param> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let ty = tokens.first()?;
+    if !ty.starts_with("address") {
+        return None;
+    }
+
+    // Unnamed parameter such as `function f(address)` has no identifier to check.
+    if tokens.len() <= 1 {
+        return None;
+    }
+
+    let last = tokens.last()?;
+    let name = last.trim_matches(|c: char| !is_ident_char(c));
+    if name.is_empty() {
+        return None;
+    }
+
+    Some(Param {
+        name: name.to_string(),
+        is_array: trimmed.contains('['),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -380,29 +392,40 @@ const VALIDATOR_HINTS: &[&str] = &[
     "relayer",
 ];
 
+const ZERO_ADDRESS_PATTERNS: &[&str] = &[
+    "address(0)",
+    "address(0x0)",
+    "address(uint160(0))",
+    "0x0000000000000000000000000000000000000000",
+];
+
+const MUTATION_PREFIXES: &[&str] = &[
+    ".push(",
+    ".pop(",
+    ".add(",
+    ".remove(",
+    ".set(",
+];
+
 /// True when the function is a validator-set / signer-set mutation routine,
 /// either by naming convention or by writing to a validator-shaped slot.
-fn mutates_validator_set(name: &str, compact_body: &str) -> bool {
+fn mutates_validator_set(name: &str, lower_compact_body: &[char]) -> bool {
     let lower_name = name.to_ascii_lowercase();
     if VALIDATOR_HINTS.iter().any(|h| lower_name.contains(h)) {
         return true;
     }
 
-    let chars: Vec<char> = compact_body.to_ascii_lowercase().chars().collect();
-
     for hint in VALIDATOR_HINTS {
         let mut from = 0;
-        while let Some(start) = find_from(&chars, hint, from) {
-            // Expand to the full identifier containing the hint.
+        while let Some(start) = find_from(lower_compact_body, hint, from) {
             let mut end = start + hint.len();
-            while end < chars.len() && is_ident_char(chars[end]) {
+            while end < lower_compact_body.len() && is_ident_char(lower_compact_body[end]) {
                 end += 1;
             }
             from = start + hint.len();
 
-            // `validators[x] = ...`
-            let after = if end < chars.len() && chars[end] == '[' {
-                match matching(&chars, end, '[', ']') {
+            let after = if end < lower_compact_body.len() && lower_compact_body[end] == '[' {
+                match matching(lower_compact_body, end, '[', ']') {
                     Some(close) => close + 1,
                     None => continue,
                 }
@@ -410,23 +433,31 @@ fn mutates_validator_set(name: &str, compact_body: &str) -> bool {
                 end
             };
 
-            if after >= chars.len() {
+            if after >= lower_compact_body.len() {
                 continue;
             }
-            let tail: String = chars[after..].iter().collect();
-            let is_write = (tail.starts_with('=') && !tail.starts_with("=="))
-                || tail.starts_with(".push(")
-                || tail.starts_with(".pop(")
-                || tail.starts_with(".add(")
-                || tail.starts_with(".remove(")
-                || tail.starts_with(".set(");
-            if is_write {
+
+            if is_mutation_at(lower_compact_body, after) {
                 return true;
             }
         }
     }
 
     false
+}
+
+fn is_mutation_at(chars: &[char], idx: usize) -> bool {
+    if chars[idx] == '=' && chars.get(idx + 1) != Some(&'=') {
+        return true;
+    }
+    MUTATION_PREFIXES
+        .iter()
+        .any(|prefix| starts_with_str(chars, idx, prefix))
+}
+
+fn starts_with_str(chars: &[char], idx: usize, prefix: &str) -> bool {
+    let p: Vec<char> = prefix.chars().collect();
+    idx + p.len() <= chars.len() && chars[idx..idx + p.len()] == p[..]
 }
 
 fn compact(s: &str) -> String {
@@ -436,7 +467,7 @@ fn compact(s: &str) -> String {
 /// Char-index substring search (byte offsets are unsafe for slicing here).
 fn find_from(chars: &[char], needle: &str, from: usize) -> Option<usize> {
     let n: Vec<char> = needle.chars().collect();
-    if n.is_empty() || n.len() > chars.len() {
+    if n.is_empty() || from + n.len() > chars.len() {
         return None;
     }
     (from..=chars.len() - n.len()).find(|&i| chars[i..i + n.len()] == n[..])
@@ -444,10 +475,7 @@ fn find_from(chars: &[char], needle: &str, from: usize) -> Option<usize> {
 
 fn mentions_zero_address(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
-    l.contains("address(0)")
-        || l.contains("address(0x0)")
-        || l.contains("address(uint160(0))")
-        || l.contains("0x0000000000000000000000000000000000000000")
+    ZERO_ADDRESS_PATTERNS.iter().any(|pat| l.contains(pat))
 }
 
 /// Whole-identifier occurrence test over whitespace-stripped source.
@@ -469,7 +497,7 @@ struct Guard {
 }
 
 /// Extracts `require(...)`, `assert(...)` and `if (...)` guards from a body.
-fn guards(compact_body: &str) -> Vec<Guard> {
+fn extract_guards(compact_body: &str) -> Vec<Guard> {
     let chars: Vec<char> = compact_body.chars().collect();
     let mut out = Vec::new();
 
@@ -492,8 +520,10 @@ fn guards(compact_body: &str) -> Vec<Guard> {
 
             let aborts = if is_if {
                 let tail_end = (close + 200).min(chars.len());
-                let tail: String = chars[close + 1..tail_end].iter().collect();
-                let tail = tail.to_ascii_lowercase();
+                let tail: String = chars[close + 1..tail_end]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
                 tail.contains("revert") || tail.contains("require(") || tail.contains("throw")
             } else {
                 true
@@ -561,7 +591,10 @@ fn has_zero_helper_call(compact_text: &str, name: &str) -> bool {
         while start > 0 && is_ident_char(chars[start - 1]) {
             start -= 1;
         }
-        let callee: String = chars[start..i].iter().collect::<String>().to_ascii_lowercase();
+        let callee: String = chars[start..i]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
         if callee.contains("zero") || callee.contains("validaddress") {
             return true;
         }
@@ -571,25 +604,26 @@ fn has_zero_helper_call(compact_text: &str, name: &str) -> bool {
 }
 
 /// True when `param` is provably asserted non-zero before use.
-fn has_zero_check(param: &Param, compact_header: &str, compact_body: &str) -> bool {
+fn has_zero_check(
+    param: &Param,
+    compact_header: &str,
+    compact_body: &str,
+    guards: &[Guard],
+) -> bool {
     let mut names = vec![param.name.clone()];
     if param.is_array {
         // `address candidate = validators[i]; require(candidate != address(0));`
         names.extend(aliases_of(compact_body, &param.name));
     }
 
-    for name in &names {
-        // Guarding modifier on the signature, e.g. `nonZeroAddress(validator)`.
-        if has_zero_helper_call(compact_header, name) {
-            return true;
-        }
-        // Internal helper inside the body.
-        if has_zero_helper_call(compact_body, name) {
-            return true;
-        }
+    let helper_checked = names.iter().any(|name| {
+        has_zero_helper_call(compact_header, name) || has_zero_helper_call(compact_body, name)
+    });
+    if helper_checked {
+        return true;
     }
 
-    guards(compact_body).into_iter().any(|g| {
+    guards.iter().any(|g| {
         g.aborts && mentions_zero_address(&g.cond) && names.iter().any(|n| references(&g.cond, n))
     })
 }
@@ -706,5 +740,36 @@ mod tests {
             }
         "#;
         assert_eq!(flagged(src), vec!["addValidator".to_string()]);
+    }
+
+    #[test]
+    fn non_reverting_if_is_not_treated_as_a_guard() {
+        let src = r#"
+            contract C {
+                mapping(address => bool) public isValidator;
+                function addValidator(address v) external {
+                    if (v == address(0)) { emit ZeroSeen(v); }
+                    isValidator[v] = true;
+                }
+            }
+        "#;
+        assert_eq!(flagged(src), vec!["addValidator".to_string()]);
+    }
+
+    #[test]
+    fn accepts_array_alias_zero_check() {
+        let src = r#"
+            contract C {
+                address[] public signers;
+                function addSigners(address[] calldata batch) external {
+                    for (uint256 i = 0; i < batch.length; i++) {
+                        address candidate = batch[i];
+                        require(candidate != address(0), "zero signer");
+                        signers.push(candidate);
+                    }
+                }
+            }
+        "#;
+        assert!(flagged(src).is_empty());
     }
 }

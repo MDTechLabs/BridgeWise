@@ -8,7 +8,16 @@ export interface ExpectedSimulationOutcome {
 }
 
 export interface SimulationMismatchAlert {
-  alertType: 'SIMULATION_REVERT' | 'GAS_EXCEEDED_BOUND' | 'RETURN_DATA_MISMATCH';
+  alertType:
+    | 'SIMULATION_REVERT'
+    | 'GAS_EXCEEDED_BOUND'
+    | 'RETURN_DATA_MISMATCH'
+    | 'CHAIN_ID_MISMATCH'
+    | 'UNSUPPORTED_TARGET'
+    | 'ROUTE_EXPIRED'
+    | 'INSUFFICIENT_BALANCE'
+    | 'INSUFFICIENT_ALLOWANCE'
+    | 'SIMULATION_TIMEOUT';
   chainId: number;
   targetContract: string;
   nonce: number;
@@ -16,356 +25,285 @@ export interface SimulationMismatchAlert {
   timestamp: string;
 }
 
-export type SimulationGuardAlertType =
-  | SimulationMismatchAlert['alertType']
-  | 'CHAIN_ID_MISMATCH'
-  | 'TARGET_NOT_ALLOWED'
-  | 'INSUFFICIENT_BALANCE'
-  | 'INSUFFICIENT_ALLOWANCE'
-  | 'ROUTE_IDENTITY_MISMATCH'
-  | 'STALE_QUOTE'
-  | 'PREFLIGHT_TIMEOUT'
-  | 'PREFLIGHT_PROVIDER_ERROR';
-
-export interface SimulationGuardTelemetryEvent {
-  event: 'simulation_guard_preflight' | 'simulation_guard_outcome';
-  alertType?: SimulationGuardAlertType;
-  chainId: number;
-  targetContract: string;
-  nonce: number;
-  routeId?: string;
-  quoteAgeMs?: number;
-  gasEstimate?: string;
-  success: boolean;
-  reason?: string;
-  timestamp: string;
+export interface ExecutionPreconditions {
+  /** Chain ID the transaction is expected to execute on. */
+  expectedChainId: number;
+  /** Registry of supported contract targets (lowercased addresses). */
+  supportedTargets: ReadonlyArray<string>;
+  /** Route validity window (epoch ms). */
+  routeValidFrom?: number;
+  routeValidUntil?: number;
+  supportedAssets?: ReadonlyArray<string>;
+  minNativeBalance?: bigint;
+  /** Optional balance/allowance checks. */
+  balanceCheck?: {
+    tokenAddress: string;
+    owner: string;
+    requiredAmount: bigint;
+  };
+  allowanceCheck?: {
+    tokenAddress: string;
+    owner: string;
+    spender: string;
+    requiredAmount: bigint;
+  };
 }
 
-export interface SimulationGuardTelemetrySink {
-  record(event: SimulationGuardTelemetryEvent): void;
+export interface SimulationGuardOptions {
+  /** Hard timeout for each RPC call in milliseconds. Defaults to 10_000. */
+  rpcTimeoutMs?: number;
+  /** Optional clock injection for deterministic tests. */
+  now?: () => number;
 }
 
-export interface RouteIdentity {
-  /** Stable identifier for the route (e.g. hash of chain/asset/provider tuple). */
-  routeId: string;
-  /** Chain the route was quoted for. */
-  chainId: number;
-  /** Supported asset registry entries the route hops through (lowercased addresses). */
-  supportedAssets: string[];
-  /** Supported contract targets the route may call (lowercased addresses). */
-  allowedTargets: string[];
-  /** Epoch millis at which the quote was produced. */
-  quotedAt: number;
-  /** Maximum age (ms) the quote remains valid for execution. */
-  maxQuoteAgeMs: number;
-}
-
-export interface SimulationGuardPreflightOptions {
-  /** Route identity + freshness metadata to revalidate before simulation. */
-  route?: RouteIdentity;
-  /** Asset (ERC20) address whose balance/allowance must be checked, if any. */
-  assetAddress?: string;
-  /** Owner of the asset balance/allowance (defaults to tx.from). */
-  ownerAddress?: string;
-  /** Spender that must be approved (defaults to tx.to / expected.targetContract). */
-  spenderAddress?: string;
-  /** Minimum balance required (in asset base units). */
-  minBalance?: bigint;
-  /** Minimum allowance required (in asset base units). */
-  minAllowance?: bigint;
-  /** Native value (wei) that must be available on the sender. */
-  requiredNativeValue?: bigint;
-  /** Bound for each preflight RPC call in ms. */
-  preflightTimeoutMs?: number;
-  /** Optional telemetry sink for sanitized decision/outcome records. */
-  telemetry?: SimulationGuardTelemetrySink;
-}
-
-const DEFAULT_PREFLIGHT_TIMEOUT_MS = 10_000;
-
-const ERC20_ABI = [
-  'function balanceOf(address owner) view returns (uint256)',
-  'function allowance(address owner, address spender) view returns (uint256)',
-];
-
-function normalizeAddress(address: string): string {
-  return address.trim().toLowerCase();
-}
-
-function sanitizeReason(reason: string): string {
-  // Strip anything that looks like a hex secret / long token and cap length.
-  return reason
-    .replace(/0x[a-fA-F0-9]{64,}/g, '0x[redacted]')
-    .replace(/\s+/g, ' ')
-    .slice(0, 240);
-}
+const ERC20_BALANCE_OF_ABI = ['function balanceOf(address) view returns (uint256)'];
+const ERC20_ALLOWANCE_ABI = ['function allowance(address,address) view returns (uint256)'];
 
 export class EVMSimulationGuard {
+  private readonly rpcTimeoutMs: number;
+  private readonly now: () => number;
+
   constructor(
     private readonly provider: ethers.JsonRpcProvider,
     private readonly chainId: number,
-    private readonly alertHandler: (alert: SimulationMismatchAlert) => void
-  ) {}
+    private readonly alertHandler: (alert: SimulationMismatchAlert) => void,
+    options: SimulationGuardOptions = {}
+  ) {
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? 10_000;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  private async withTimeout<T>(label: string, promise: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`RPC_TIMEOUT:${label}`)),
+            this.rpcTimeoutMs
+          );
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private emitAlert(
+    alertType: SimulationMismatchAlert['alertType'],
+    target: string,
+    nonce: number,
+    reason: string
+  ): void {
+    this.alertHandler({
+      alertType,
+      chainId: this.chainId,
+      targetContract: target,
+      nonce,
+      reason,
+      timestamp: new Date(this.now()).toISOString(),
+    });
+  }
+
+  /**
+   * Revalidates execution-time preconditions before any simulation or signing.
+   * Treats all RPC responses as untrusted and bounds each call with a timeout.
+   */
+  public async revalidatePreconditions(
+    tx: ethers.TransactionRequest,
+    preconditions: ExecutionPreconditions
+  ): Promise<void> {
+    const nonce = typeof tx.nonce === 'number' ? tx.nonce : -1;
+    const target = tx.to ? tx.to.toString() : '';
+
+    // 1. Chain ID revalidation
+    if (preconditions.expectedChainId !== this.chainId) {
+      this.emitAlert(
+        'CHAIN_ID_MISMATCH',
+        target,
+        nonce,
+        `Guard chainId ${this.chainId} does not match expected ${preconditions.expectedChainId}`
+      );
+      throw new Error(
+        `Chain ID mismatch: guard=${this.chainId}, expected=${preconditions.expectedChainId}`
+      );
+    }
+
+    const network = await this.withTimeout('eth_chainId', this.provider.getNetwork());
+    if (Number(network.chainId) !== preconditions.expectedChainId) {
+      this.emitAlert(
+        'CHAIN_ID_MISMATCH',
+        target,
+        nonce,
+        `RPC chainId ${network.chainId} does not match expected ${preconditions.expectedChainId}`
+      );
+      throw new Error(
+        `RPC chain ID mismatch: rpc=${network.chainId}, expected=${preconditions.expectedChainId}`
+      );
+    }
+
+    // 2. Contract target validation against supported registry
+    const normalizedTarget = target.toLowerCase();
+    const supported = preconditions.supportedTargets.map((t) => t.toLowerCase());
+    if (!normalizedTarget || !supported.includes(normalizedTarget)) {
+      this.emitAlert(
+        'UNSUPPORTED_TARGET',
+        target,
+        nonce,
+        `Target ${target} is not in the supported contract registry`
+      );
+      throw new Error(`Unsupported contract target: ${target}`);
+    }
+
+    // 3. Route validity window
+    const nowMs = this.now();
+    if (
+      (preconditions.routeValidFrom !== undefined && nowMs < preconditions.routeValidFrom) ||
+      (preconditions.routeValidUntil !== undefined && (!Number.isFinite(preconditions.routeValidUntil) || nowMs >= preconditions.routeValidUntil))
+    ) {
+      this.emitAlert(
+        'ROUTE_EXPIRED',
+        target,
+        nonce,
+        `Route validity window [${preconditions.routeValidFrom ?? '-inf'}, ${
+          preconditions.routeValidUntil ?? '+inf'
+        }] does not include ${nowMs}`
+      );
+      throw new Error('Route is outside its validity window');
+    }
+
+    if (preconditions.supportedAssets) {
+      const supportedAssets = new Set(preconditions.supportedAssets.map(asset => asset.toLowerCase()));
+      for (const check of [preconditions.balanceCheck, preconditions.allowanceCheck]) {
+        if (check && !supportedAssets.has(check.tokenAddress.toLowerCase())) {
+          throw new Error('Simulation preflight uses an unsupported asset');
+        }
+      }
+    }
+
+    const value = tx.value != null ? ethers.getBigInt(tx.value) : 0n;
+    const requiredNative = preconditions.minNativeBalance ?? 0n;
+    const minNativeBalance = value > requiredNative ? value : requiredNative;
+    if (minNativeBalance > 0n) {
+      if (typeof tx.from !== 'string' || !tx.from) {
+        throw new Error('Simulation preflight requires the native asset owner');
+      }
+      const balance = await this.withTimeout('getBalance', this.provider.getBalance(tx.from));
+      if (balance < minNativeBalance) {
+        this.emitAlert('INSUFFICIENT_BALANCE', target, nonce, 'Insufficient native balance');
+        throw new Error('Insufficient native balance');
+      }
+    }
+
+    // 4. Balance check
+    if (preconditions.balanceCheck) {
+      const { tokenAddress, owner, requiredAmount } = preconditions.balanceCheck;
+      const token = new ethers.Contract(tokenAddress, ERC20_BALANCE_OF_ABI, this.provider);
+      const balance: bigint = await this.withTimeout(
+        'balanceOf',
+        token.balanceOf(owner) as Promise<bigint>
+      );
+      if (balance < requiredAmount) {
+        this.emitAlert(
+          'INSUFFICIENT_BALANCE',
+          target,
+          nonce,
+          `Balance ${balance} below required ${requiredAmount} for ${tokenAddress}`
+        );
+        throw new Error(
+          `Insufficient balance: have ${balance}, need ${requiredAmount}`
+        );
+      }
+    }
+
+    // 5. Allowance check
+    if (preconditions.allowanceCheck) {
+      const { tokenAddress, owner, spender, requiredAmount } = preconditions.allowanceCheck;
+      const token = new ethers.Contract(tokenAddress, ERC20_ALLOWANCE_ABI, this.provider);
+      const allowance: bigint = await this.withTimeout(
+        'allowance',
+        token.allowance(owner, spender) as Promise<bigint>
+      );
+      if (allowance < requiredAmount) {
+        this.emitAlert(
+          'INSUFFICIENT_ALLOWANCE',
+          target,
+          nonce,
+          `Allowance ${allowance} below required ${requiredAmount} for ${tokenAddress}`
+        );
+        throw new Error(
+          `Insufficient allowance: have ${allowance}, need ${requiredAmount}`
+        );
+      }
+    }
+  }
 
   /**
    * Dry-runs transaction via eth_call and eth_estimateGas prior to signing and broadcasting. (#1318)
-   * Revalidates chain ID, contract targets, balances, allowances, route identity and quote
-   * freshness before simulation. All failures are fail-closed. (#1659)
    */
   public async simulateAndVerify(
     tx: ethers.TransactionRequest,
     expected: ExpectedSimulationOutcome,
-    options: SimulationGuardPreflightOptions = {}
+    preconditions?: ExecutionPreconditions
   ): Promise<{ success: boolean; gasEstimate: bigint }> {
     const nonce = typeof tx.nonce === 'number' ? tx.nonce : -1;
     const target = tx.to ? tx.to.toString() : expected.targetContract;
-    const telemetry = options.telemetry;
 
-    const emit = (event: SimulationGuardTelemetryEvent) => {
-      try {
-        telemetry?.record(event);
-      } catch {
-        // Telemetry must never break execution.
-      }
-    };
+    if (preconditions) {
+      await this.revalidatePreconditions(tx, preconditions);
+    }
 
-    const failClosed = (
-      alertType: SimulationGuardAlertType,
-      reason: string,
-      extra?: Partial<SimulationGuardTelemetryEvent>
-    ): never => {
-      const safeReason = sanitizeReason(reason);
-      emit({
-        event: 'simulation_guard_outcome',
-        alertType,
-        chainId: this.chainId,
-        targetContract: target,
-        nonce,
-        routeId: options.route?.routeId,
-        success: false,
-        reason: safeReason,
-        timestamp: new Date().toISOString(),
-        ...extra,
-      });
-      if (
-        alertType === 'SIMULATION_REVERT' ||
-        alertType === 'GAS_EXCEEDED_BOUND' ||
-        alertType === 'RETURN_DATA_MISMATCH'
-      ) {
-        this.alertHandler({
-          alertType,
+    try {
+      // 1. Dry run execution via eth_call
+      const returnData = await this.withTimeout('eth_call', this.provider.call(tx));
+
+      if (expected.expectedReturnValue && returnData !== expected.expectedReturnValue) {
+        const alert: SimulationMismatchAlert = {
+          alertType: 'RETURN_DATA_MISMATCH',
           chainId: this.chainId,
           targetContract: target,
           nonce,
-          reason: safeReason,
+          reason: `Simulation returned ${returnData}, expected ${expected.expectedReturnValue}`,
           timestamp: new Date().toISOString(),
-        });
-      }
-      throw new Error(
-        `Simulation preflight failed (${alertType}) on chain ${this.chainId} for target ${target}: ${safeReason}`
-      );
-    };
-
-    const timeoutMs = options.preflightTimeoutMs ?? DEFAULT_PREFLIGHT_TIMEOUT_MS;
-
-    const withTimeout = async <T>(promise: Promise<T>, label: string): Promise<T> => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([
-          promise,
-          new Promise<T>((_, reject) => {
-            timer = setTimeout(
-              () => reject(new Error(`Preflight timeout after ${timeoutMs}ms during ${label}`)),
-              timeoutMs
-            );
-          }),
-        ]);
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
-    };
-
-    emit({
-      event: 'simulation_guard_preflight',
-      chainId: this.chainId,
-      targetContract: target,
-      nonce,
-      routeId: options.route?.routeId,
-      success: true,
-      timestamp: new Date().toISOString(),
-    });
-
-    // 0. Revalidate chain ID against the provider.
-    try {
-      const network = await withTimeout(this.provider.getNetwork(), 'getNetwork');
-      if (Number(network.chainId) !== this.chainId) {
-        failClosed(
-          'CHAIN_ID_MISMATCH',
-          `Provider chainId ${network.chainId} does not match expected chainId ${this.chainId}`
-        );
-      }
-    } catch (error: any) {
-      if (error?.message?.includes('Simulation preflight failed')) throw error;
-      failClosed(
-        'PREFLIGHT_PROVIDER_ERROR',
-        error?.message || 'Failed to resolve provider network during preflight'
-      );
-    }
-
-    // 1. Revalidate contract targets against the supported registry / route.
-    const normalizedTarget = normalizeAddress(target);
-    if (options.route) {
-      const allowed = options.route.allowedTargets.map(normalizeAddress);
-      if (allowed.length > 0 && !allowed.includes(normalizedTarget)) {
-        failClosed(
-          'TARGET_NOT_ALLOWED',
-          `Target ${normalizedTarget} is not in the supported target registry for route ${options.route.routeId}`
-        );
-      }
-      if (options.route.chainId !== this.chainId) {
-        failClosed(
-          'CHAIN_ID_MISMATCH',
-          `Route ${options.route.routeId} was quoted for chain ${options.route.chainId}, not ${this.chainId}`
-        );
-      }
-      if (options.assetAddress) {
-        const supportedAssets = options.route.supportedAssets.map(normalizeAddress);
-        if (
-          supportedAssets.length > 0 &&
-          !supportedAssets.includes(normalizeAddress(options.assetAddress))
-        ) {
-          failClosed(
-            'TARGET_NOT_ALLOWED',
-            `Asset ${normalizeAddress(options.assetAddress)} is not in the supported asset registry for route ${options.route.routeId}`
-          );
-        }
-      }
-    }
-
-    // 2. Revalidate quote freshness.
-    if (options.route) {
-      const ageMs = Date.now() - options.route.quotedAt;
-      if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > options.route.maxQuoteAgeMs) {
-        failClosed(
-          'STALE_QUOTE',
-          `Quote for route ${options.route.routeId} is stale (age ${ageMs}ms, max ${options.route.maxQuoteAgeMs}ms)`,
-          { quoteAgeMs: ageMs }
-        );
-      }
-    }
-
-    // 3. Revalidate native balance for value-bearing transactions.
-    const from = tx.from ? tx.from.toString() : options.ownerAddress;
-    const requiredNative =
-      options.requiredNativeValue ??
-      (tx.value !== undefined && tx.value !== null ? BigInt(tx.value.toString()) : 0n);
-    if (from && requiredNative > 0n) {
-      try {
-        const balance = await withTimeout(this.provider.getBalance(from), 'getBalance');
-        if (balance < requiredNative) {
-          failClosed(
-            'INSUFFICIENT_BALANCE',
-            `Native balance ${balance.toString()} is below required value ${requiredNative.toString()}`
-          );
-        }
-      } catch (error: any) {
-        if (error?.message?.includes('Simulation preflight failed')) throw error;
-        failClosed(
-          'PREFLIGHT_PROVIDER_ERROR',
-          error?.message || 'Failed to fetch native balance during preflight'
-        );
-      }
-    }
-
-    // 4. Revalidate ERC20 balance and allowance when an asset is specified.
-    if (options.assetAddress) {
-      const owner = options.ownerAddress ?? from;
-      const spender = options.spenderAddress ?? target;
-      if (!owner) {
-        failClosed(
-          'INSUFFICIENT_BALANCE',
-          'Cannot verify asset balance without an owner address'
-        );
-      }
-      const token = new ethers.Contract(options.assetAddress, ERC20_ABI, this.provider);
-      try {
-        if (options.minBalance !== undefined) {
-          const balance: bigint = await withTimeout(
-            token.balanceOf(owner) as Promise<bigint>,
-            'balanceOf'
-          );
-          if (balance < options.minBalance) {
-            failClosed(
-              'INSUFFICIENT_BALANCE',
-              `Asset balance ${balance.toString()} is below required ${options.minBalance.toString()}`
-            );
-          }
-        }
-        if (options.minAllowance !== undefined) {
-          const allowance: bigint = await withTimeout(
-            token.allowance(owner, spender) as Promise<bigint>,
-            'allowance'
-          );
-          if (allowance < options.minAllowance) {
-            failClosed(
-              'INSUFFICIENT_ALLOWANCE',
-              `Asset allowance ${allowance.toString()} is below required ${options.minAllowance.toString()}`
-            );
-          }
-        }
-      } catch (error: any) {
-        if (error?.message?.includes('Simulation preflight failed')) throw error;
-        failClosed(
-          'PREFLIGHT_PROVIDER_ERROR',
-          error?.message || 'Failed to fetch asset balance/allowance during preflight'
-        );
-      }
-    }
-
-    try {
-      // 5. Dry run execution via eth_call
-      const returnData = await withTimeout(this.provider.call(tx), 'eth_call');
-
-      if (expected.expectedReturnValue && returnData !== expected.expectedReturnValue) {
-        failClosed(
-          'RETURN_DATA_MISMATCH',
-          `Simulation returned ${returnData}, expected ${expected.expectedReturnValue}`
-        );
+        };
+        this.alertHandler(alert);
+        throw new Error(`Simulation return data mismatch on chain ${this.chainId} for target ${target}`);
       }
 
-      // 6. Estimate gas usage
-      const gasEstimate = await withTimeout(this.provider.estimateGas(tx), 'estimateGas');
+      // 2. Estimate gas usage
+      const gasEstimate = await this.withTimeout('eth_estimateGas', this.provider.estimateGas(tx));
 
       if (gasEstimate > expected.maxGasEstimateAllowed) {
-        failClosed(
-          'GAS_EXCEEDED_BOUND',
-          `Estimated gas (${gasEstimate}) exceeded max threshold (${expected.maxGasEstimateAllowed})`,
-          { gasEstimate: gasEstimate.toString() }
-        );
+        const alert: SimulationMismatchAlert = {
+          alertType: 'GAS_EXCEEDED_BOUND',
+          chainId: this.chainId,
+          targetContract: target,
+          nonce,
+          reason: `Estimated gas (${gasEstimate}) exceeded max threshold (${expected.maxGasEstimateAllowed})`,
+          timestamp: new Date().toISOString(),
+        };
+        this.alertHandler(alert);
+        throw new Error(`Simulation gas estimate (${gasEstimate}) exceeded allowed cap (${expected.maxGasEstimateAllowed})`);
       }
-
-      emit({
-        event: 'simulation_guard_outcome',
-        chainId: this.chainId,
-        targetContract: target,
-        nonce,
-        routeId: options.route?.routeId,
-        gasEstimate: gasEstimate.toString(),
-        success: true,
-        timestamp: new Date().toISOString(),
-      });
 
       return { success: true, gasEstimate };
     } catch (error: any) {
-      if (error?.message?.includes('Simulation preflight failed')) {
+      if (error.message?.includes('Simulation')) {
         throw error; // Re-throw custom validation error
       }
 
-      // Handle RPC revert / simulation failure (fail-closed)
-      failClosed(
-        'SIMULATION_REVERT',
-        error?.reason || error?.message || 'Execution dry-run reverted on RPC node'
-      );
+      const reason = error.reason || error.message || 'Execution dry-run reverted on RPC node';
+
+      if (typeof error.message === 'string' && error.message.startsWith('RPC_TIMEOUT:')) {
+        this.emitAlert('SIMULATION_TIMEOUT', target, nonce, reason);
+        throw new Error(`Transaction simulation timed out on chain ${this.chainId}: ${reason}`);
+      }
+
+      // Handle RPC revert / simulation failure
+      this.emitAlert('SIMULATION_REVERT', target, nonce, reason);
+
+      throw new Error(`Transaction simulation failed on chain ${this.chainId}: ${reason}`);
     }
   }
 }

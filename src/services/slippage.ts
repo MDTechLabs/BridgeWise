@@ -5,6 +5,8 @@ export interface Route {
   toTokenAddress: string;
   amountIn: string; // in wei or smallest unit
   amountOutMin: string; // minimum output amount
+  expectedOutput?: string; // quote-provided expected output amount (in wei or smallest unit)
+  validUntil?: number; // unix timestamp (ms) after which the quote is stale
   // other route details...
 }
 
@@ -12,6 +14,16 @@ export interface SlippageEstimate {
   slippagePercentage: number; // slippage as a percentage (e.g., 0.5 for 0.5%)
   estimatedLoss: string; // estimated loss in output token amount (in wei or smallest unit)
   expectedOutput: string; // expected output amount without slippage
+  minimumReceived: string; // minimum output amount the user will accept
+}
+
+const UINT_STRING_PATTERN = /^\d+$/;
+
+function parseUint(value: string, fieldName: string): bigint {
+  if (typeof value !== 'string' || !UINT_STRING_PATTERN.test(value)) {
+    throw new Error(`Invalid ${fieldName}: expected a non-negative integer string`);
+  }
+  return BigInt(value);
 }
 
 /**
@@ -165,37 +177,70 @@ function validateRouteAgainstRegistry(
 }
 
 /**
- * Calculate slippage for a given route.
- * Validates amounts and asset identifiers against the supported registry when provided.
+ * Calculate slippage for a given route using quote-provided expected output.
+ * Rejects malformed or expired route data rather than falling back to a
+ * placeholder price assumption.
  */
 export function calculateSlippage(
   route: Route,
-  registry?: SupportedAssetRegistry,
+  registryOrNow: SupportedAssetRegistry | number = Date.now(),
   options?: { fees?: string; gas?: string },
 ): SlippageEstimate {
-  if (registry) {
-    validateRouteAgainstRegistry(route, registry);
-  } else {
-    // Even without a registry, reject malformed identifiers and amounts.
-    normalizeAssetIdentifier(route.fromTokenAddress);
-    normalizeAssetIdentifier(route.toTokenAddress);
+  const now = typeof registryOrNow === 'number' ? registryOrNow : Date.now();
+  if (!route || typeof route !== 'object') {
+    throw new Error('Invalid route: route must be an object');
   }
 
-  const amountIn = parseAmount(route.amountIn, 'amountIn');
-  const amountOutMin = parseAmount(route.amountOutMin, 'amountOutMin');
+  if (
+    !Number.isInteger(route.fromChainId) ||
+    route.fromChainId <= 0 ||
+    !Number.isInteger(route.toChainId) ||
+    route.toChainId <= 0
+  ) {
+    throw new Error('Invalid route: chain IDs must be positive integers');
+  }
+
+  if (
+    typeof route.fromTokenAddress !== 'string' ||
+    route.fromTokenAddress.trim() === '' ||
+    typeof route.toTokenAddress !== 'string' ||
+    route.toTokenAddress.trim() === ''
+  ) {
+    throw new Error('Invalid route: token addresses must be non-empty strings');
+  }
+
+  if (typeof registryOrNow !== 'number') {
+    validateRouteAgainstRegistry(route, registryOrNow);
+  }
+
+  if (route.validUntil !== undefined) {
+    if (typeof route.validUntil !== 'number' || !Number.isFinite(route.validUntil)) {
+      throw new Error('Invalid route: validUntil must be a finite timestamp');
+    }
+    if (route.validUntil <= now) {
+      throw new Error('Expired route: quote validity window has elapsed');
+    }
+  }
+
+  const amountIn = parseUint(route.amountIn, 'amountIn');
+  const amountOutMin = parseUint(route.amountOutMin, 'amountOutMin');
 
   if (amountIn <= 0n) {
-    throw new InvalidRouteError('amountIn must be greater than zero');
-  }
-  if (amountOutMin <= 0n) {
-    throw new InvalidRouteError('amountOutMin must be greater than zero');
+    throw new Error('Invalid route: amountIn must be greater than zero');
   }
 
-  const fees = options?.fees !== undefined ? parseAmount(options.fees, 'fees') : 0n;
-  const gas = options?.gas !== undefined ? parseAmount(options.gas, 'gas') : 0n;
+  if (route.expectedOutput === undefined) {
+    throw new Error('Invalid route: expectedOutput is required from the quote');
+  }
+  const expectedOutput = parseUint(route.expectedOutput, 'expectedOutput');
 
-  // Placeholder: assume 1:1 price for simplicity (not realistic but for demonstration)
-  const expectedOutput = amountIn; // 1:1 ratio
+  if (expectedOutput <= 0n) {
+    throw new Error('Invalid route: expectedOutput must be greater than zero');
+  }
+
+  if (amountOutMin > expectedOutput) {
+    throw new Error('Invalid route: amountOutMin cannot exceed expectedOutput');
+  }
 
   if (amountOutMin > expectedOutput) {
     throw new InvalidRouteError('amountOutMin cannot exceed expected output');
@@ -216,8 +261,8 @@ export function calculateSlippage(
     minimumReceived: amountOutMin.toString(),
     amounts: {
       principal: amountIn.toString(),
-      fees: fees.toString(),
-      gas: gas.toString(),
+      fees: options?.fees === undefined ? '0' : parseAmount(options.fees, 'fees').toString(),
+      gas: options?.gas === undefined ? '0' : parseAmount(options.gas, 'gas').toString(),
       minimumReceived: amountOutMin.toString(),
       expectedOutput: expectedOutput.toString(),
     },

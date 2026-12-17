@@ -19,7 +19,8 @@ export type {
 } from "./types";
 
 export { parseCorpusFile, assertCorpusConsistent, CorpusValidationError, CORPUS_LIMITS } from "./regression/corpus-validator";
-export { runConformanceSuite, formatConformanceReport, BUILT_IN_CASES } from "./conformance/runner";
+export { runConformanceSuite, formatConformanceReport } from "./conformance/runner";
+export { BUILT_IN_CASES } from "./conformance/cases";
 export type {
   RouteProvider,
   ProviderHealthResult,
@@ -34,31 +35,6 @@ export type {
 export { DEFAULT_CONFORMANCE_TIMEOUT_MS } from "./conformance/types";
 export { runRegressionCorpus, formatRegressionReport, diffOutcome, hopSignature } from "./regression/runner";
 export { DEFAULT_CASE_TIMEOUT_MS, DEFAULT_FEE_TOLERANCE, SUPPORTED_SCHEMA_VERSIONS } from "./regression/types";
-export {
-  canonicalAssetId,
-  normalizeAssetIdentifier,
-  isNativeAsset,
-  isWrappedNativeAsset,
-  wrappedNativeForChain,
-  NATIVE_ASSET_SENTINEL,
-} from "./assets/normalize";
-export type { NormalizedAsset, AssetKind } from "./assets/normalize";
-export { validateHopAgainstRegistry, validateRouteAgainstRegistry } from "./assets/hop-validator";
-export type { HopValidationResult, RouteValidationResult } from "./assets/hop-validator";
-export {
-  serializeQuoteSnapshot,
-  parseQuoteSnapshot,
-  diffQuoteSnapshots,
-  QUOTE_SNAPSHOT_SCHEMA_VERSION,
-} from "./quotes/snapshot";
-export type { QuoteSnapshot, QuoteSnapshotDiff } from "./quotes/snapshot";
-export {
-  withBoundedTimeout,
-  runBoundedProviders,
-  DEFAULT_PROVIDER_TIMEOUT_MS,
-  MAX_PROVIDER_TIMEOUT_MS,
-} from "./providers/timeout";
-export type { BoundedProviderResult, BoundedProviderOptions } from "./providers/timeout";
 export type {
   CaseOutcome,
   CaseResult,
@@ -75,3 +51,8 @@ export type {
   RegressionRequest,
   RunnerOptions,
 } from "./regression/types";
+
+export { normalizeAssetId, isNativeSentinel, isWrappedNativeAddress, requiresWrapUnwrap, NATIVE_SENTINEL } from "./types";
+export type { CanonicalAssetId, AssetKind } from "./types";
+export { normalizeNodeId, validateHop } from "./path-finder";
+export type { AssetRegistry, SupportedChain, SupportedAsset, HopValidationIssue } from "./path-finder";

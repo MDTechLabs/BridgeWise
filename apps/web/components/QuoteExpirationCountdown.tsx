@@ -1,29 +1,18 @@
 import { useState, useEffect, useCallback } from "react";
 
 export interface QuoteExpirationCountdownProps {
-  expiresAt: string | number | Date; // ISO string, unix ms, or Date
+  expiresAt: string | number | Date | null | undefined; // ISO string, unix ms, or Date
+  issuedAt?: string | number | Date | null; // optional validity window start
   onExpire?: () => void;
   onRefresh?: () => void;
-  /** Called whenever the quote's executability changes (e.g. becomes stale/expired). */
   onValidityChange?: (valid: boolean) => void;
-  /** Maximum allowed validity window in seconds; quotes expiring beyond this are treated as stale. */
   maxValiditySeconds?: number;
   className?: string;
 }
 
-type Status = "healthy" | "warning" | "critical" | "expired" | "stale";
+type Status = "healthy" | "warning" | "critical" | "expired" | "invalid";
 
-const DEFAULT_MAX_VALIDITY_SECONDS = 600;
-
-function parseExpiry(expiresAt: string | number | Date): number {
-  if (expiresAt instanceof Date) return expiresAt.getTime();
-  if (typeof expiresAt === "number") return expiresAt;
-  const parsed = new Date(expiresAt).getTime();
-  return Number.isFinite(parsed) ? parsed : NaN;
-}
-
-function getStatus(secondsLeft: number, stale: boolean): Status {
-  if (stale) return "stale";
+function getStatus(secondsLeft: number): Status {
   if (secondsLeft <= 0) return "expired";
   if (secondsLeft <= 10) return "critical";
   if (secondsLeft <= 30) return "warning";
@@ -37,25 +26,57 @@ function formatTime(seconds: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+/**
+ * Parse an expiry timestamp into unix ms. Returns null for missing,
+ * malformed, or non-finite values so callers never treat an invalid
+ * quote as executable.
+ */
+function parseTimestamp(value: string | number | Date | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) {
+    const t = value.getTime();
+    return Number.isFinite(t) ? t : null;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const t = new Date(trimmed).getTime();
+    return Number.isFinite(t) ? t : null;
+  }
+  return null;
+}
+
 export function QuoteExpirationCountdown({
   expiresAt,
+  issuedAt,
   onExpire,
   onRefresh,
   onValidityChange,
-  maxValiditySeconds = DEFAULT_MAX_VALIDITY_SECONDS,
+  maxValiditySeconds = 600,
   className = "",
 }: QuoteExpirationCountdownProps) {
-  const expiryMs = parseExpiry(expiresAt);
-  const isStale = !Number.isFinite(expiryMs) || expiryMs - Date.now() > maxValiditySeconds * 1000;
+  const expiryMs = parseTimestamp(expiresAt);
+  const issuedMs = parseTimestamp(issuedAt);
+  const windowMs =
+    expiryMs !== null && issuedMs !== null && expiryMs > issuedMs
+      ? expiryMs - issuedMs
+      : null;
 
   const getSecondsLeft = useCallback(() => {
-    if (!Number.isFinite(expiryMs)) return 0;
+    if (expiryMs === null) return 0;
     return Math.max(0, Math.floor((expiryMs - Date.now()) / 1000));
   }, [expiryMs]);
 
   const [secondsLeft, setSecondsLeft] = useState(getSecondsLeft);
-  const status = getStatus(secondsLeft, isStale);
-  const isExecutable = status === "healthy" || status === "warning" || status === "critical";
+  const invalid =
+    expiryMs === null ||
+    (issuedAt != null && (issuedMs === null || windowMs === null)) ||
+    (windowMs ?? expiryMs - Date.now()) > maxValiditySeconds * 1000;
+  const status: Status = invalid ? "invalid" : getStatus(secondsLeft);
+  const isExecutable = status !== "invalid" && status !== "expired";
 
   useEffect(() => {
     onValidityChange?.(isExecutable);
@@ -63,7 +84,8 @@ export function QuoteExpirationCountdown({
 
   useEffect(() => {
     setSecondsLeft(getSecondsLeft());
-    if (!Number.isFinite(expiryMs)) {
+    if (expiryMs === null) return;
+    if (getSecondsLeft() <= 0) {
       onExpire?.();
       return;
     }
@@ -77,91 +99,6 @@ export function QuoteExpirationCountdown({
     }, 1000);
     return () => clearInterval(interval);
   }, [expiryMs, getSecondsLeft, onExpire]);
-======
-
-<<<<<<<< SEARCH
-    expired: {
-      label: "Quote expired",
-      color: "bw-countdown--expired",
-      icon: "✕",
-    },
-  };
-
-  const cfg = statusConfig[status];
-  const progress =
-    status === "expired"
-      ? 0
-      : Math.min(1, secondsLeft / Math.max(1, getSecondsLeft() + 1));
-=======
-    expired: {
-      label: "Quote expired",
-      color: "bw-countdown--expired",
-      icon: "✕",
-    },
-    stale: {
-      label: "Quote stale",
-      color: "bw-countdown--expired",
-      icon: "✕",
-    },
-  };
-
-  const cfg = statusConfig[status];
-  const progress =
-    status === "expired" || status === "stale"
-      ? 0
-      : Math.min(1, secondsLeft / Math.max(1, getSecondsLeft() + 1));
-======
-
-<<<<<<<< SEARCH
-        {(status === "expired" || status === "critical") && onRefresh && (
-          <button
-            className="bw-countdown__refresh"
-            onClick={onRefresh}
-            title="Refresh quote"
-            aria-label="Refresh quote"
-          >
-            ↺
-          </button>
-        )}
-      </div>
-=======
-        {(status === "expired" || status === "stale" || status === "critical") && onRefresh && (
-          <button
-            className="bw-countdown__refresh"
-            onClick={onRefresh}
-            title="Refresh quote"
-            aria-label="Refresh quote"
-          >
-            ↺
-          </button>
-        )}
-      </div>
-      {!isExecutable && (
-        <span className="bw-countdown__blocked" role="alert">
-          Execution blocked: refresh the quote before continuing.
-        </span>
-      )}
-======
-
-<<<<<<<< SEARCH
-        @keyframes bw-pulse {
-          from { border-color: #dc262644; }
-          to   { border-color: #dc2626cc; }
-        }
-=======
-        .bw-countdown__blocked {
-          display: inline-block;
-          margin-left: 8px;
-          font-family: system-ui, sans-serif;
-          font-size: 11px;
-          font-weight: 600;
-          color: #dc2626;
-        }
-
-        @keyframes bw-pulse {
-          from { border-color: #dc262644; }
-          to   { border-color: #dc2626cc; }
-        }
 
   const statusConfig = {
     healthy: {
@@ -184,13 +121,22 @@ export function QuoteExpirationCountdown({
       color: "bw-countdown--expired",
       icon: "✕",
     },
+    invalid: {
+      label: "Quote invalid",
+      color: "bw-countdown--expired",
+      icon: "?",
+    },
   };
 
   const cfg = statusConfig[status];
   const progress =
-    status === "expired"
+    status === "expired" || status === "invalid"
       ? 0
-      : Math.min(1, secondsLeft / Math.max(1, getSecondsLeft() + 1));
+      : windowMs !== null
+        ? Math.min(1, Math.max(0, (secondsLeft * 1000) / windowMs))
+        : Math.min(1, secondsLeft / Math.max(1, getSecondsLeft() + 1));
+  const nonExecutable = status === "expired" || status === "invalid";
+  const displayTime = status === "invalid" ? "--:--" : formatTime(secondsLeft);
 
   return (
     <>
@@ -256,6 +202,10 @@ export function QuoteExpirationCountdown({
           margin-left: 2px;
         }
         .bw-countdown__refresh:hover { opacity: 1; }
+        .bw-countdown__nonexec {
+          font-weight: 600;
+          opacity: 0.9;
+        }
 
         /* Status colours */
         .bw-countdown--healthy {
@@ -288,21 +238,33 @@ export function QuoteExpirationCountdown({
           to   { border-color: #dc2626cc; }
         }
       `}</style>
-      <div className={`bw-countdown ${cfg.color} ${className}`} role="timer" aria-live="polite" aria-label={`${cfg.label}: ${formatTime(secondsLeft)}`}>
+      <div
+        className={`bw-countdown ${cfg.color} ${className}`}
+        role="timer"
+        aria-live="polite"
+        aria-label={`${cfg.label}: ${displayTime}${nonExecutable ? " — not executable" : ""}`}
+        data-status={status}
+        data-executable={nonExecutable ? "false" : "true"}
+      >
         <div
           className="bw-countdown__progress"
           style={{ transform: `scaleX(${progress})` }}
           aria-hidden="true"
         />
         <span className="bw-countdown__icon" aria-hidden="true">{cfg.icon}</span>
-        <span className="bw-countdown__time">{formatTime(secondsLeft)}</span>
-        <span className="bw-countdown__label">{cfg.label}</span>
-        {(status === "expired" || status === "critical") && onRefresh && (
+        <span className="bw-countdown__time">{displayTime}</span>
+        <span className="bw-countdown__label">
+          {cfg.label}
+          {nonExecutable && (
+            <span className="bw-countdown__nonexec" aria-hidden="true"> · not executable</span>
+          )}
+        </span>
+        {(nonExecutable || status === "critical") && onRefresh && (
           <button
             className="bw-countdown__refresh"
             onClick={onRefresh}
-            title="Refresh quote"
-            aria-label="Refresh quote"
+            title={nonExecutable ? "Refresh expired quote" : "Refresh quote"}
+            aria-label={nonExecutable ? "Refresh expired quote" : "Refresh quote"}
           >
             ↺
           </button>

@@ -14,15 +14,18 @@ export interface FeeBreakdownProps {
   /** Token symbol, e.g. "USDC" */
   token: string;
   /**
-   * Optional: principal amount being bridged (in token units).
-   * Displayed separately from fees so estimates are explainable.
+   * Optional principal (amount being bridged, in token units). When provided,
+   * the breakdown distinguishes principal from fees and derives the minimum
+   * received amount.
    */
   principal?: number;
   /**
-   * Optional: minimum amount received after slippage (in token units).
+   * Optional explicit minimum received amount (in token units). Takes
+   * precedence over the value derived from principal, fees and slippage.
    */
-  minimumReceived?: number;
+  minReceived?: number;
   /**
+  minimumReceived?: number;
    * Optional: display fees as USD equivalents alongside token amounts.
    * Pass the USD price of 1 token unit to enable this.
    */
@@ -32,9 +35,10 @@ export interface FeeBreakdownProps {
    */
   slippagePercent?: number;
   /**
-   * Optional: timestamp (ms since epoch) when the quote expires.
-   * When provided, remaining validity is shown and expired quotes are flagged.
+   * Optional quote validity window end (epoch ms). When the quote is expired
+   * the breakdown is flagged so stale estimates are never presented as final.
    */
+  quoteValidUntil?: number;
   quoteExpiresAt?: number;
   /** Loading state — shows skeleton rows */
   isLoading?: boolean;
@@ -254,9 +258,11 @@ export function TransactionFeeBreakdown({
   gasFee,
   token,
   principal,
+  minReceived,
   minimumReceived,
   tokenPriceUsd,
   slippagePercent,
+  quoteValidUntil,
   quoteExpiresAt,
   isLoading = false,
   className,
@@ -264,8 +270,23 @@ export function TransactionFeeBreakdown({
   const totalFee = bridgeFee + gasFee;
   const canonicalToken = normalizeTokenSymbol(token);
   const tokenLabel = formatTokenLabel(token);
-  const validity =
-    quoteExpiresAt != null ? formatValidity(quoteExpiresAt, Date.now()) : null;
+  const expiresAt = quoteValidUntil ?? quoteExpiresAt;
+  const validity = expiresAt != null ? formatValidity(expiresAt, Date.now()) : null;
+
+  const isExpired = expiresAt != null && expiresAt <= Date.now();
+
+  // Minimum received: explicit value wins, otherwise derive from principal
+  // minus fees and slippage tolerance. Never negative.
+  const derivedMinReceived =
+    principal != null
+      ? Math.max(
+          0,
+          principal -
+            totalFee -
+            (slippagePercent != null ? (principal * slippagePercent) / 100 : 0),
+        )
+      : undefined;
+  const effectiveMinReceived = minReceived ?? minimumReceived ?? derivedMinReceived;
 
   return (
     <>
@@ -300,6 +321,20 @@ export function TransactionFeeBreakdown({
         >
           Fee Breakdown
         </p>
+
+        {isExpired && (
+          <p
+            role="alert"
+            style={{
+              margin: '0 0 0.75rem',
+              fontSize: '0.75rem',
+              color: 'rgb(251,191,36)',
+            }}
+          >
+            This quote has expired. Refresh to get a current estimate before
+            executing.
+          </p>
+        )}
 
         {isLoading ? (
           <>
@@ -406,18 +441,17 @@ export function TransactionFeeBreakdown({
               highlight
             />
 
-            {minimumReceived != null && (
+            {effectiveMinReceived != null && (
               <FeeRow
                 label="Minimum received"
-                sublabel="After fees and slippage"
-                amount={minimumReceived}
+                sublabel="After fees and max slippage"
+                amount={effectiveMinReceived}
                 token={canonicalToken}
                 tokenPriceUsd={tokenPriceUsd}
               />
             )}
           </>
         )}
->>>> End of file
       </div>
     </>
   );

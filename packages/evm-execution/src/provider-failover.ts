@@ -14,63 +14,88 @@ export interface FailoverConfig {
   maxConsecutiveFailures: number;
   cooldownPeriodMs: number;
   recoveryWeightBonus: number;
-  /** Upper bound for any single RPC request issued through the manager. */
+  /** Maximum time a single RPC request may take before it is treated as a failure. */
   requestTimeoutMs: number;
-  /** Upper bound for the total time spent trying providers in one failover attempt. */
-  totalTimeoutMs: number;
-  /** Maximum number of providers tried in a single failover attempt. */
-  maxAttempts: number;
+  /** Maximum time allowed for a half-open recovery probe before it is aborted. */
+  probeTimeoutMs: number;
 }
 
-export interface FailoverAttemptResult<T> {
-  ok: boolean;
-  value?: T;
-  nodeId?: string;
-  error?: string;
-  attempts: number;
-  elapsedMs: number;
-  timedOut: boolean;
-}
+export type ProviderValidator = (node: { id: string; url: string }) => { valid: boolean };
 
-export interface FailoverTelemetryEvent {
-  type: 'selection' | 'success' | 'failure' | 'exhausted' | 'rejected';
-  nodeId?: string;
-  reason?: string;
-  attempts?: number;
-  elapsedMs?: number;
-  healthScore?: number;
+export type CircuitState = 'closed' | 'open' | 'half-open';
+
+export interface FailoverDecisionTelemetry {
   timestamp: number;
-}
-
-export interface ProviderValidationResult {
-  valid: boolean;
+  event: 'selected' | 'probe_started' | 'probe_succeeded' | 'probe_failed' | 'fail_closed' | 'cooldown_expired';
+  nodeId?: string;
+  circuitState?: CircuitState;
+  candidateCount: number;
+  availableCount: number;
+  healthScore?: number;
+  consecutiveFailures?: number;
+  avgLatencyMs?: number;
   reason?: string;
 }
 
-export type ProviderValidator = (node: { id: string; url: string }) => ProviderValidationResult;
+export type TelemetrySink = (event: FailoverDecisionTelemetry) => void;
+
+export class NoHealthyProviderError extends Error {
+  public readonly code = 'NO_HEALTHY_PROVIDER';
+  constructor(message = 'No RPC provider has passed a recovery probe; failing closed.') {
+    super(message);
+    this.name = 'NoHealthyProviderError';
+  }
+}
+
+export class ProviderRequestTimeoutError extends Error {
+  public readonly code = 'PROVIDER_REQUEST_TIMEOUT';
+  constructor(nodeId: string, timeoutMs: number) {
+    super(`RPC provider ${nodeId} timed out after ${timeoutMs}ms`);
+    this.name = 'ProviderRequestTimeoutError';
+  }
+}
+
+/**
+ * Sanitizes arbitrary error reasons so telemetry never leaks URLs, credentials or
+ * raw provider payloads. Only a bounded, alphanumeric summary is retained.
+ */
+export function sanitizeReason(reason: unknown): string {
+  const raw = typeof reason === 'string' ? reason : reason instanceof Error ? reason.message : String(reason ?? 'unknown');
+  // Strip URLs, query strings and anything resembling a credential/token.
+  const scrubbed = raw
+    .replace(/https?:\/\/\S+/gi, '[redacted-url]')
+    .replace(/(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+    .replace(/[^a-zA-Z0-9 _\-.:()\[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return scrubbed.slice(0, 160) || 'unknown';
+}
 
 export class EVMProviderFailoverManager {
   private nodes: ProviderNode[] = [];
   private readonly config: FailoverConfig;
-  private readonly validator?: ProviderValidator;
-  private readonly telemetrySink?: (event: FailoverTelemetryEvent) => void;
+  private readonly telemetrySink?: TelemetrySink;
+  /** Nodes currently executing a half-open recovery probe. */
+  private readonly probingNodes = new Set<string>();
+  /** Nodes that have passed a probe and are eligible for selection again. */
+  private readonly recoveredNodes = new Set<string>();
 
   constructor(
     nodes: { id: string; url: string; weight?: number }[],
     config?: Partial<FailoverConfig>,
-    options?: { validator?: ProviderValidator; telemetry?: (event: FailoverTelemetryEvent) => void },
+    telemetrySink?: TelemetrySink,
+    private readonly validator?: ProviderValidator,
   ) {
     this.config = {
       maxConsecutiveFailures: 3,
       cooldownPeriodMs: 60 * 1000, // 1 minute cooldown
       recoveryWeightBonus: 10,
-      requestTimeoutMs: 5 * 1000,
-      totalTimeoutMs: 15 * 1000,
-      maxAttempts: 3,
+      requestTimeoutMs: 10 * 1000,
+      probeTimeoutMs: 5 * 1000,
       ...config,
     };
-    this.validator = options?.validator;
-    this.telemetrySink = options?.telemetry;
+
+    this.telemetrySink = telemetrySink;
 
     this.nodes = nodes.map((n) => ({
       id: n.id,
@@ -82,65 +107,75 @@ export class EVMProviderFailoverManager {
     }));
   }
 
-  private emit(event: Omit<FailoverTelemetryEvent, 'timestamp'>): void {
-    const sanitized: FailoverTelemetryEvent = {
-      ...event,
-      // Never leak URLs, credentials or raw provider payloads into telemetry.
-      reason: event.reason ? this.sanitizeReason(event.reason) : undefined,
-      timestamp: Date.now(),
-    };
+  private emit(event: Omit<FailoverDecisionTelemetry, 'timestamp'>): void {
+    const payload: FailoverDecisionTelemetry = { timestamp: Date.now(), ...event };
     if (this.telemetrySink) {
       try {
-        this.telemetrySink(sanitized);
+        this.telemetrySink(payload);
       } catch {
-        // Telemetry must never break routing.
+        // Telemetry must never break routing decisions.
       }
     }
   }
 
-  private sanitizeReason(reason: string): string {
-    return reason
-      .replace(/https?:\/\/[^\s"']+/gi, '[redacted-url]')
-      .replace(/(api[_-]?key|token|secret|password)=([^&\s]+)/gi, '$1=[redacted]')
-      .slice(0, 200);
-  }
-
-  private isNodeValid(node: ProviderNode): boolean {
-    if (!this.validator) return true;
-    try {
-      const result = this.validator({ id: node.id, url: node.url });
-      if (!result.valid) {
-        this.emit({ type: 'rejected', nodeId: node.id, reason: result.reason ?? 'registry-validation-failed' });
-      }
-      return result.valid;
-    } catch (err) {
-      this.emit({ type: 'rejected', nodeId: node.id, reason: `validator-error: ${(err as Error).message}` });
-      return false;
+  private getCircuitState(node: ProviderNode): CircuitState {
+    if (node.consecutiveFailures < this.config.maxConsecutiveFailures) {
+      return 'closed';
     }
+    if (this.probingNodes.has(node.id) ||
+        (node.lastFailureTime !== undefined && Date.now() - node.lastFailureTime >= this.config.cooldownPeriodMs)) {
+      return 'half-open';
+    }
+    return 'open';
   }
 
   /**
-   * Returns the ordered list of candidate providers that are healthy, out of cooldown and
-   * pass registry/preflight validation. Never returns unvalidated nodes.
+   * Retrieves the healthiest available provider node, bypassing nodes in cooldown. (#1317)
+   * Nodes whose cooldown has expired enter a half-open state and must pass a bounded
+   * recovery probe before they can be selected again. If no node is eligible the manager
+   * fails closed by throwing {@link NoHealthyProviderError} rather than selecting an
+   * unprobed node.
    */
-  public getCandidateProviders(): Array<{ id: string; provider: ethers.JsonRpcProvider }> {
+  public getBestProvider(): { id: string; provider: ethers.JsonRpcProvider } {
     const now = Date.now();
+    const candidateCount = this.nodes.length;
 
     const availableNodes = this.nodes.filter((node) => {
       if (!this.isNodeValid(node)) return false;
       if (node.consecutiveFailures >= this.config.maxConsecutiveFailures) {
-        if (node.lastFailureTime && now - node.lastFailureTime > this.config.cooldownPeriodMs) {
-          // Cooldown expired, permit trial recovery
-          node.consecutiveFailures = 0;
-          node.healthScore = Math.min(100, node.healthScore + this.config.recoveryWeightBonus);
-          console.info(`[PROVIDER_RECOVERY] Node ${node.id} exiting cooldown. Trial health score restored to ${node.healthScore}`);
+        if (this.recoveredNodes.has(node.id)) {
           return true;
+        }
+        if (node.lastFailureTime && now - node.lastFailureTime > this.config.cooldownPeriodMs) {
+          // Cooldown expired: node is eligible only for a half-open probe, not direct selection.
+          this.emit({
+            event: 'cooldown_expired',
+            nodeId: node.id,
+            circuitState: 'half-open',
+            candidateCount,
+            availableCount: 0,
+            healthScore: node.healthScore,
+            consecutiveFailures: node.consecutiveFailures,
+            avgLatencyMs: node.avgLatencyMs,
+          });
+          return false;
         }
         return false;
       }
       return true;
     });
 
+    if (availableNodes.length === 0) {
+      this.emit({
+        event: 'fail_closed',
+        candidateCount,
+        availableCount: 0,
+        reason: 'no_healthy_provider',
+      });
+      throw new NoHealthyProviderError();
+    }
+
+    // Sort by highest health score, then lowest latency
     availableNodes.sort((a, b) => {
       if (b.healthScore !== a.healthScore) {
         return b.healthScore - a.healthScore;
@@ -148,89 +183,168 @@ export class EVMProviderFailoverManager {
       return a.avgLatencyMs - b.avgLatencyMs;
     });
 
-    return availableNodes.map((n) => ({ id: n.id, provider: n.provider }));
+    const selected = availableNodes[0];
+    this.emit({
+      event: 'selected',
+      nodeId: selected.id,
+      circuitState: this.getCircuitState(selected),
+      candidateCount,
+      availableCount: availableNodes.length,
+      healthScore: selected.healthScore,
+      consecutiveFailures: selected.consecutiveFailures,
+      avgLatencyMs: selected.avgLatencyMs,
+    });
+
+    return { id: selected.id, provider: selected.provider };
   }
 
   /**
-   * Executes an RPC operation with bounded per-request and total timeouts, failing over across
-   * validated providers only. Returns a structured result instead of throwing on provider errors.
+   * Runs a bounded half-open recovery probe against a node whose cooldown has expired.
+   * Returns true only when the probe succeeds within {@link FailoverConfig.probeTimeoutMs}.
+   * A failed or timed-out probe re-opens the circuit and restarts the cooldown.
+   */
+  public async probeNode(nodeId: string): Promise<boolean> {
+    const node = this.nodes.find((n) => n.id === nodeId);
+    if (!node || !this.isNodeValid(node)) return false;
+
+    if (node.consecutiveFailures < this.config.maxConsecutiveFailures) {
+      return true;
+    }
+    if (this.getCircuitState(node) !== "half-open" || this.probingNodes.has(nodeId)) {
+      return false;
+    }
+
+    this.probingNodes.add(nodeId);
+    this.emit({
+      event: 'probe_started',
+      nodeId,
+      circuitState: 'half-open',
+      candidateCount: this.nodes.length,
+      availableCount: 0,
+      healthScore: node.healthScore,
+      consecutiveFailures: node.consecutiveFailures,
+      avgLatencyMs: node.avgLatencyMs,
+    });
+
+    const startedAt = Date.now();
+    try {
+      await this.withTimeout(node.provider.getBlockNumber(), this.config.probeTimeoutMs, nodeId);
+      const latency = Date.now() - startedAt;
+
+      this.probingNodes.delete(nodeId);
+      this.recoveredNodes.add(nodeId);
+      node.consecutiveFailures = 0;
+      node.avgLatencyMs = Math.round((node.avgLatencyMs * 4 + latency) / 5);
+      node.healthScore = Math.min(100, node.healthScore + this.config.recoveryWeightBonus);
+
+      this.emit({
+        event: 'probe_succeeded',
+        nodeId,
+        circuitState: 'closed',
+        candidateCount: this.nodes.length,
+        availableCount: 1,
+        healthScore: node.healthScore,
+        consecutiveFailures: node.consecutiveFailures,
+        avgLatencyMs: node.avgLatencyMs,
+      });
+      return true;
+    } catch (err) {
+      this.probingNodes.delete(nodeId);
+      this.recoveredNodes.delete(nodeId);
+      node.consecutiveFailures = this.config.maxConsecutiveFailures;
+      node.healthScore = Math.max(0, node.healthScore - 25);
+      node.lastFailureTime = Date.now();
+
+      this.emit({
+        event: 'probe_failed',
+        nodeId,
+        circuitState: 'open',
+        candidateCount: this.nodes.length,
+        availableCount: 0,
+        healthScore: node.healthScore,
+        consecutiveFailures: node.consecutiveFailures,
+        avgLatencyMs: node.avgLatencyMs,
+        reason: sanitizeReason(err),
+      });
+      return false;
+    }
+  }
+
+  /**
+   * Executes an RPC call against the best available provider with a bounded timeout.
+   * Timeouts are recorded as failures and surfaced to the caller; no unprobed fallback
+   * node is ever selected.
    */
   public async executeWithFailover<T>(
     operation: (provider: ethers.JsonRpcProvider) => Promise<T>,
-  ): Promise<FailoverAttemptResult<T>> {
+  ): Promise<{ nodeId: string; result: T }> {
+    const { id, provider } = this.getBestProvider();
     const startedAt = Date.now();
-    const candidates = this.getCandidateProviders().slice(0, Math.max(1, this.config.maxAttempts));
+    try {
+      const result = await this.withTimeout(operation(provider), this.config.requestTimeoutMs, id);
+      this.recordSuccess(id, Date.now() - startedAt);
+      return { nodeId: id, result };
+    } catch (err) {
+      this.recordFailure(id, sanitizeReason(err));
+      throw err;
+    }
+  }
 
-    if (candidates.length === 0) {
-      this.emit({ type: 'exhausted', reason: 'no-valid-providers' });
-      return { ok: false, error: 'No validated RPC providers available', attempts: 0, elapsedMs: 0, timedOut: false };
+  private isNodeValid(node: ProviderNode): boolean {
+    try {
+      return this.validator?.({ id: node.id, url: node.url }).valid ?? true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Tries bounded fallback for read-only RPC operations. */
+  public async executeReadWithFallback<T>(
+    operation: (provider: ethers.JsonRpcProvider) => Promise<T>,
+    budget: { totalTimeoutMs: number; maxAttempts: number },
+  ): Promise<{ nodeId: string; result: T }> {
+    if (!Number.isFinite(budget.totalTimeoutMs) || budget.totalTimeoutMs <= 0 ||
+        !Number.isSafeInteger(budget.maxAttempts) || budget.maxAttempts < 1) {
+      throw new Error('Invalid provider fallback budget');
     }
 
-    let attempts = 0;
-    let lastError = 'unknown-error';
-    let timedOut = false;
-
-    for (const candidate of candidates) {
-      const remaining = this.config.totalTimeoutMs - (Date.now() - startedAt);
-      if (remaining <= 0) {
-        timedOut = true;
-        lastError = 'total-timeout-exceeded';
-        break;
-      }
-
-      const timeoutMs = Math.min(this.config.requestTimeoutMs, remaining);
-      attempts++;
-      this.emit({ type: 'selection', nodeId: candidate.id, attempts });
-
-      const attemptStart = Date.now();
+    const deadline = Date.now() + Math.min(budget.totalTimeoutMs, 60_000);
+    const candidates = this.nodes
+      .filter(node => this.getCircuitState(node) === 'closed' && this.isNodeValid(node))
+      .sort((a, b) => b.healthScore - a.healthScore || a.avgLatencyMs - b.avgLatencyMs)
+      .slice(0, budget.maxAttempts);
+    for (const node of candidates) {
+      const startedAt = Date.now();
+      const remaining = deadline - startedAt;
+      if (remaining <= 0) break;
+      if (this.getCircuitState(node) !== 'closed' || !this.isNodeValid(node)) continue;
       try {
-        const value = await this.withTimeout(operation(candidate.provider), timeoutMs);
-        const latency = Date.now() - attemptStart;
-        this.recordSuccess(candidate.id, latency);
-        this.emit({ type: 'success', nodeId: candidate.id, attempts, elapsedMs: Date.now() - startedAt });
-        return { ok: true, value, nodeId: candidate.id, attempts, elapsedMs: Date.now() - startedAt, timedOut: false };
-      } catch (err) {
-        const isTimeout = (err as Error)?.name === 'TimeoutError';
-        timedOut = timedOut || isTimeout;
-        lastError = isTimeout ? 'request-timeout' : (err as Error)?.message ?? 'provider-error';
-        this.recordFailure(candidate.id, lastError);
-        this.emit({ type: 'failure', nodeId: candidate.id, reason: lastError, attempts, elapsedMs: Date.now() - startedAt });
+        const result = await this.withTimeout(
+          operation(node.provider),
+          Math.min(this.config.requestTimeoutMs, remaining),
+          node.id,
+        );
+        this.recordSuccess(node.id, Date.now() - startedAt);
+        return { nodeId: node.id, result };
+      } catch (error) {
+        this.recordFailure(node.id, sanitizeReason(error));
       }
     }
-
-    this.emit({ type: 'exhausted', reason: lastError, attempts, elapsedMs: Date.now() - startedAt });
-    return { ok: false, error: lastError, attempts, elapsedMs: Date.now() - startedAt, timedOut };
+    throw new NoHealthyProviderError('No validated RPC provider completed the request within the fallback budget.');
   }
 
-  private withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  private async withTimeout<T>(promise: Promise<T>, timeoutMs: number, nodeId: string): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        const err = new Error(`RPC request timed out after ${timeoutMs}ms`);
-        err.name = 'TimeoutError';
-        reject(err);
-      }, timeoutMs);
-    });
-    return Promise.race([promise, timeout]).finally(() => {
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new ProviderRequestTimeoutError(nodeId, timeoutMs)), timeoutMs);
+        }),
+      ]);
+    } finally {
       if (timer) clearTimeout(timer);
-    });
-  }
-=======
-
-  /**
-   * Retrieves the healthiest available provider node, bypassing nodes in cooldown. (#1317)
-   */
-  public getBestProvider(): { id: string; provider: ethers.JsonRpcProvider } {
-    const candidates = this.getCandidateProviders();
-
-    if (candidates.length === 0) {
-      console.error('[PROVIDER_FAILOVER_FATAL] All RPC provider nodes are currently unhealthy, in cooldown or failed validation!');
-      // Do not silently fall back to an unvalidated or unhealthy node.
-      this.emit({ type: 'exhausted', reason: 'no-valid-providers' });
-      throw new Error('No validated RPC provider available');
     }
-
-    return candidates[0];
   }
 
   /**
@@ -243,6 +357,7 @@ export class EVMProviderFailoverManager {
     node.consecutiveFailures = 0;
     node.avgLatencyMs = Math.round((node.avgLatencyMs * 4 + latencyMs) / 5); // Rolling average
     node.healthScore = Math.min(100, node.healthScore + 2);
+    this.recoveredNodes.delete(nodeId);
   }
 
   /**
@@ -255,21 +370,35 @@ export class EVMProviderFailoverManager {
     node.consecutiveFailures++;
     node.healthScore = Math.max(0, node.healthScore - 25);
     node.lastFailureTime = Date.now();
+    this.recoveredNodes.delete(nodeId);
 
-    console.warn(`[PROVIDER_FAILURE] Node ${node.id} failed (consecutive: ${node.consecutiveFailures}, health: ${node.healthScore}). Reason: ${errorReason}`);
+    const safeReason = sanitizeReason(errorReason);
+    console.warn(`[PROVIDER_FAILURE] Node ${node.id} failed (consecutive: ${node.consecutiveFailures}, health: ${node.healthScore}). Reason: ${safeReason}`);
 
     if (node.consecutiveFailures >= this.config.maxConsecutiveFailures) {
       console.error(`[PROVIDER_FAILOVER] Node ${node.id} has exceeded max failures. Entering ${this.config.cooldownPeriodMs}ms cooldown.`);
     }
+
+    this.emit({
+      event: 'probe_failed',
+      nodeId: node.id,
+      circuitState: this.getCircuitState(node),
+      candidateCount: this.nodes.length,
+      availableCount: 0,
+      healthScore: node.healthScore,
+      consecutiveFailures: node.consecutiveFailures,
+      avgLatencyMs: node.avgLatencyMs,
+      reason: safeReason,
+    });
   }
 
-  public getNodeStatus(): Array<{ id: string; healthScore: number; failures: number; avgLatencyMs: number; validated: boolean }> {
+  public getNodeStatus(): Array<{ id: string; healthScore: number; failures: number; avgLatencyMs: number; circuitState: CircuitState }> {
     return this.nodes.map((n) => ({
       id: n.id,
       healthScore: n.healthScore,
       failures: n.consecutiveFailures,
       avgLatencyMs: n.avgLatencyMs,
-      validated: this.isNodeValid(n),
+      circuitState: this.getCircuitState(n),
     }));
   }
 }

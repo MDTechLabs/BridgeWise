@@ -1,7 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 
 export interface UseQuoteExpirationOptions {
-  expiresAt: string | number | Date | null;
+  expiresAt: string | number | Date | null | undefined;
+  /** Optional issuance timestamp used to derive the validity window. */
+  issuedAt?: string | number | Date | null;
   onExpire?: () => void;
   /** Poll interval in ms. Default 1000. */
   interval?: number;
@@ -10,24 +12,23 @@ export interface UseQuoteExpirationOptions {
 export interface UseQuoteExpirationReturn {
   secondsLeft: number;
   isExpired: boolean;
-  /** Alias of `isExpired`; true when the quote must not be executed. */
-  isStale: boolean;
-  /** True only while the quote has a valid, unexpired window. */
-  isExecutable: boolean;
   isWarning: boolean;   // <= 30s
   isCritical: boolean;  // <= 10s
+  /** True only when the quote has a valid, non-expired expiry timestamp. */
+  isValid: boolean;
+  isStale: boolean;
+  /** True when the expiry value is missing or unparseable. */
+  isInvalid: boolean;
+  /** True when the quote is valid and safe to execute. */
+  isExecutable: boolean;
   formattedTime: string;
   reset: (newExpiresAt: string | number | Date) => void;
 }
 
-function toMs(val: string | number | Date): number {
-  if (val instanceof Date) return val.getTime();
-  if (typeof val === "number") {
-    // Accept both epoch seconds and epoch milliseconds.
-    return val < 1e12 ? val * 1000 : val;
-  }
-  const parsed = Date.parse(val);
-  return Number.isNaN(parsed) ? NaN : parsed;
+function toMs(val: string | number | Date | null | undefined): number | null {
+  if (val === null || val === undefined) return null;
+  const ms = typeof val === "number" && val < 1e12 ? val * 1000 : new Date(val).getTime();
+  return Number.isFinite(ms) ? ms : null;
 }
 
 function formatTime(seconds: number): string {
@@ -52,17 +53,19 @@ function formatTime(seconds: number): string {
  */
 export function useQuoteExpiration({
   expiresAt,
+  issuedAt,
   onExpire,
   interval = 1000,
 }: UseQuoteExpirationOptions): UseQuoteExpirationReturn {
-  const [expiryMs, setExpiryMs] = useState<number | null>(() => {
-    if (expiresAt === null || expiresAt === undefined) return null;
-    const ms = toMs(expiresAt);
-    return Number.isNaN(ms) ? null : ms;
-  });
+  const [expiryMs, setExpiryMs] = useState<number | null>(() =>
+    toMs(expiresAt)
+  );
+
+  const issuedMs = toMs(issuedAt);
+  const isInvalid = expiryMs === null || (issuedMs !== null && expiryMs <= issuedMs);
 
   const getSecondsLeft = useCallback((): number => {
-    if (expiryMs === null || Number.isNaN(expiryMs)) return 0;
+    if (expiryMs === null) return 0;
     return Math.max(0, Math.floor((expiryMs - Date.now()) / 1000));
   }, [expiryMs]);
 
@@ -73,16 +76,17 @@ export function useQuoteExpiration({
 
   // Sync when expiresAt prop changes (new quote fetched)
   useEffect(() => {
-    if (expiresAt === null || expiresAt === undefined) {
-      setExpiryMs(null);
-      return;
-    }
-    const ms = toMs(expiresAt);
-    setExpiryMs(Number.isNaN(ms) ? null : ms);
+    const next = toMs(expiresAt);
+    setExpiryMs(next);
+    hasFiredRef.current = false;
   }, [expiresAt]);
 
   useEffect(() => {
-    hasFiredRef.current = false;
+    if (expiryMs === null) {
+      setSecondsLeft(0);
+      return;
+    }
+
     const s = getSecondsLeft();
     setSecondsLeft(s);
     if (s <= 0) {
@@ -109,23 +113,22 @@ export function useQuoteExpiration({
   }, [expiryMs, getSecondsLeft, interval]);
 
   const reset = useCallback((newExpiresAt: string | number | Date) => {
-    const ms = toMs(newExpiresAt);
     hasFiredRef.current = false;
-    setExpiryMs(Number.isNaN(ms) ? null : ms);
+    setExpiryMs(toMs(newExpiresAt));
   }, []);
 
-  // A quote without a valid expiry window is never considered executable.
-  const hasValidWindow = expiryMs !== null && !Number.isNaN(expiryMs);
-  const isExpired = !hasValidWindow || secondsLeft <= 0;
-  const isStale = isExpired;
+  const isExpired = expiryMs === null || secondsLeft <= 0;
+  const isValid = !isInvalid && !isExpired;
 
   return {
     secondsLeft,
     isExpired,
-    isStale,
-    isExecutable: !isExpired,
-    isWarning: !isExpired && secondsLeft <= 30,
-    isCritical: !isExpired && secondsLeft <= 10,
+    isWarning: isValid && secondsLeft <= 30,
+    isCritical: isValid && secondsLeft <= 10,
+    isValid,
+    isStale: !isValid,
+    isInvalid,
+    isExecutable: isValid,
     formattedTime: formatTime(secondsLeft),
     reset,
   };

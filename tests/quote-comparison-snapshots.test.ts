@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect } from '@jest/globals';
 
 /**
  * Quote comparison snapshot regression suite.
@@ -747,7 +747,7 @@ describe('quote comparison snapshots', () => {
       expect(json.startsWith('{"decision":')).toBe(true);
       expect(json).toContain('"schemaVersion":1');
       expect(json).toContain('"status":"valid"');
-      expect(json).toContain('"routeIdentity":"1:erc20:');
+      expect(json).toContain('"routeIdentity":"1|1:erc20:');
     });
   });
 });

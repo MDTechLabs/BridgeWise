@@ -1,61 +1,25 @@
 import { NormalizedQuote, QuoteRefreshConfig, RefreshState, RefreshTrigger } from '../types/quote.types';
 import { EventEmitter } from 'events';
 
-/**
- * Canonical asset identifier used for registry validation and native/wrapped-native
- * normalization. Native tokens are represented as `<chain>:native` and wrapped-native
- * tokens are collapsed onto the same canonical key so that a route cannot silently
- * swap between native and wrapped representations.
- */
-export interface SupportedAsset {
-  chainId: string | number;
-  symbol: string;
-  address?: string;
-  isNative?: boolean;
-  isWrappedNative?: boolean;
-  decimals?: number;
-}
-
 export interface SupportedAssetRegistry {
   isSupported(chainId: string | number, asset: string): boolean;
   normalize(chainId: string | number, asset: string): string;
 }
 
-export interface QuoteRefreshTelemetryEvent {
-  type: 'refresh-start' | 'refresh-complete' | 'refresh-error' | 'provider-timeout' | 'quote-rejected';
-  timestamp: number;
-  trigger?: string;
-  attempt?: number;
-  provider?: string;
-  reason?: string;
-  quoteCount?: number;
-  durationMs?: number;
+export interface QuoteRefreshTelemetry {
+  triggerType: RefreshTrigger['type'] | 'cache-read';
+  attempt: number;
+  durationMs: number;
+  quoteCount: number;
+  expiredCount: number;
+  rejectedCount: number;
+  outcome: 'success' | 'failure' | 'stale-rejected';
+  errorCode?: string;
 }
-
-export interface QuoteRefreshEngineOptions {
-  /** Hard upper bound for a single provider call (ms). */
-  providerTimeoutMs?: number;
-  /** Hard upper bound for the entire refresh cycle including retries (ms). */
-  refreshTimeoutMs?: number;
-  /** Maximum age of a quote before it is considered stale (ms). */
-  maxQuoteAgeMs?: number;
-  /** Supported chain/asset registry used to validate every hop. */
-  registry?: SupportedAssetRegistry;
-  /** Optional telemetry sink. Must never receive secrets. */
-  onTelemetry?: (event: QuoteRefreshTelemetryEvent) => void;
-}
-
-const DEFAULT_PROVIDER_TIMEOUT_MS = 5000;
-const DEFAULT_REFRESH_TIMEOUT_MS = 15000;
-const DEFAULT_MAX_QUOTE_AGE_MS = 60000;
 
 export class QuoteRefreshEngine extends EventEmitter {
   private refreshInterval: NodeJS.Timeout | null = null;
   private config: Required<QuoteRefreshConfig>;
-  private options: Required<Omit<QuoteRefreshEngineOptions, 'registry' | 'onTelemetry'>> & {
-    registry?: SupportedAssetRegistry;
-    onTelemetry?: (event: QuoteRefreshTelemetryEvent) => void;
-  };
   private state: RefreshState = {
     isRefreshing: false,
     lastRefreshed: null,
@@ -67,11 +31,12 @@ export class QuoteRefreshEngine extends EventEmitter {
   private abortController: AbortController | null = null;
   private refreshQueue: Promise<void>[] = [];
   private lastParams: Record<string, any> = {};
+  private lastTelemetry: QuoteRefreshTelemetry | null = null;
 
   constructor(
-    private fetchQuotesFn: (params: any, options?: { signal?: AbortSignal }) => Promise<NormalizedQuote[]>,
+    private fetchQuotesFn: (params: any, options?: { signal: AbortSignal }) => Promise<NormalizedQuote[]>,
     config: QuoteRefreshConfig = {},
-    options: QuoteRefreshEngineOptions = {}
+    private readonly options: { registry?: SupportedAssetRegistry; refreshTimeoutMs?: number } = {}
   ) {
     super();
     
@@ -81,19 +46,13 @@ export class QuoteRefreshEngine extends EventEmitter {
       autoRefresh: true,
       maxRetries: 3,
       retryDelayMs: 1000,
+      fetchTimeoutMs: 10000,
+      quoteTtlMs: 30000,
       onRefresh: () => {},
       onError: () => {},
       onRefreshStart: () => {},
       onRefreshEnd: () => {},
       ...config
-    };
-
-    this.options = {
-      providerTimeoutMs: options.providerTimeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS,
-      refreshTimeoutMs: options.refreshTimeoutMs ?? DEFAULT_REFRESH_TIMEOUT_MS,
-      maxQuoteAgeMs: options.maxQuoteAgeMs ?? DEFAULT_MAX_QUOTE_AGE_MS,
-      registry: options.registry,
-      onTelemetry: options.onTelemetry
     };
   }
 
@@ -155,10 +114,17 @@ export class QuoteRefreshEngine extends EventEmitter {
 
     // Check if parameters changed significantly (avoid unnecessary refreshes)
     if (trigger.type === 'parameter-change' && !this.hasSignificantChange(trigger.params)) {
-      return this.state.quotes;
+      // Never serve cached quotes that have expired; force a fresh fetch instead.
+      const cached = this.getValidCachedQuotes();
+      if (cached.length > 0) {
+        return cached;
+      }
     }
 
     this.abortController = new AbortController();
+    const startedAt = Date.now();
+    const configuredBudget = this.options.refreshTimeoutMs ?? 15_000;
+    const deadline = startedAt + (Number.isFinite(configuredBudget) ? Math.max(1, Math.min(configuredBudget, 60_000)) : 15_000);
 
     try {
       this.setState({
@@ -167,13 +133,11 @@ export class QuoteRefreshEngine extends EventEmitter {
         error: null
       });
 
-      const startedAt = Date.now();
       this.config.onRefreshStart();
       this.emit('refresh-start');
-      this.emitTelemetry({ type: 'refresh-start', timestamp: startedAt, trigger: trigger.type });
 
-      // Fetch quotes with retry logic, bounded by the overall refresh timeout
-      const quotes = await this.fetchWithRetry(trigger);
+      // Fetch quotes with retry logic
+      const quotes = await this.fetchWithRetry(trigger, deadline);
 
       this.setState({
         ...this.state,
@@ -184,35 +148,44 @@ export class QuoteRefreshEngine extends EventEmitter {
         quotes
       });
 
+      this.recordTelemetry({
+        triggerType: trigger.type,
+        attempt: this.state.retryCount + 1,
+        durationMs: Date.now() - startedAt,
+        quoteCount: quotes.length,
+        expiredCount: 0,
+        rejectedCount: 0,
+        outcome: 'success'
+      });
+
       this.config.onRefresh(quotes);
       this.emit('refresh-complete', quotes);
-      this.emitTelemetry({
-        type: 'refresh-complete',
-        timestamp: Date.now(),
-        trigger: trigger.type,
-        quoteCount: quotes.length,
-        durationMs: Date.now() - startedAt
-      });
 
       return quotes;
 
     } catch (error) {
+      // Fail closed: clear cached quotes so stale data is never served.
       this.setState({
         ...this.state,
         isRefreshing: false,
-        error: error as Error
+        error: error as Error,
+        quotes: []
+      });
+
+      this.recordTelemetry({
+        triggerType: trigger.type,
+        attempt: this.state.retryCount + 1,
+        durationMs: Date.now() - startedAt,
+        quoteCount: 0,
+        expiredCount: 0,
+        rejectedCount: 0,
+        outcome: 'failure',
+        errorCode: (error as Error)?.name || 'QuoteRefreshError'
       });
 
       this.config.onError(error as Error);
       this.emit('refresh-error', error);
-      this.emitTelemetry({
-        type: 'refresh-error',
-        timestamp: Date.now(),
-        trigger: trigger.type,
-        reason: this.sanitizeReason(error)
-      });
 
-      // Fail closed: never return stale/unsafe quotes as a silent fallback.
       throw error;
 
     } finally {
@@ -223,47 +196,126 @@ export class QuoteRefreshEngine extends EventEmitter {
   }
 
   /**
-   * Fetch with retry logic. Every provider call is bounded by a per-call timeout
-   * and the whole cycle is bounded by the refresh timeout. On failure we fail
-   * closed rather than selecting an unsafe fallback route.
+   * Return cached quotes only if they are still valid (not expired and matching
+   * the current chain/asset parameters). Expired entries are rejected on read.
    */
-  private async fetchWithRetry(trigger: RefreshTrigger): Promise<NormalizedQuote[]> {
+  public getValidCachedQuotes(): NormalizedQuote[] {
+    const now = Date.now();
+    const valid: NormalizedQuote[] = [];
+    let expiredCount = 0;
+    let rejectedCount = 0;
+
+    for (const quote of this.state.quotes) {
+      if (!this.isQuoteFresh(quote, now)) {
+        expiredCount++;
+        continue;
+      }
+      if (!this.matchesCurrentParams(quote) || !this.isQuoteSupported(quote)) {
+        rejectedCount++;
+        continue;
+      }
+      valid.push(quote);
+    }
+
+    if (expiredCount > 0 || rejectedCount > 0) {
+      this.recordTelemetry({
+        triggerType: 'cache-read',
+        attempt: 0,
+        durationMs: 0,
+        quoteCount: valid.length,
+        expiredCount,
+        rejectedCount,
+        outcome: valid.length > 0 ? 'success' : 'stale-rejected'
+      });
+    }
+
+    return valid;
+  }
+
+  /**
+   * Determine whether a quote is still within its validity window.
+   */
+  private isQuoteFresh(quote: NormalizedQuote, now: number = Date.now()): boolean {
+    const expiresAt = quote.validity?.expiresAt ?? quote.expiresAt;
+    if (expiresAt !== undefined && expiresAt !== null) {
+      const expiryMs = typeof expiresAt === 'number' ? expiresAt : Date.parse(String(expiresAt));
+      if (!Number.isFinite(expiryMs) || expiryMs <= now) {
+        return false;
+      }
+    }
+
+    // Fall back to the configured TTL relative to the last refresh.
+    const issuedAt = quote.validity?.issuedAt ?? quote.issuedAt ?? quote.timestamp;
+    if (issuedAt !== undefined) {
+      const age = now - issuedAt;
+      if (!Number.isFinite(age) || age < 0 || age > this.config.quoteTtlMs) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /**
+   * Revalidate a cached quote against the current chain/asset parameters.
+   */
+  private matchesCurrentParams(quote: NormalizedQuote): boolean {
+    const q = quote as any;
+    const checks: Array<[string, any]> = [
+      ['sourceChain', q.sourceChain],
+      ['destinationChain', q.destinationChain],
+      ['sourceToken', q.sourceToken],
+      ['destinationToken', q.destinationToken]
+    ];
+
+    for (const [key, value] of checks) {
+      if (value !== undefined && this.lastParams[key] !== undefined && value !== this.lastParams[key]) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /**
+   * Fetch with retry logic
+   */
+  private async fetchWithRetry(trigger: RefreshTrigger, deadline: number): Promise<NormalizedQuote[]> {
     let lastError: Error | null = null;
-    const cycleDeadline = Date.now() + this.options.refreshTimeoutMs;
     
     for (let attempt = 1; attempt <= this.config.maxRetries; attempt++) {
-      const remaining = cycleDeadline - Date.now();
-      if (remaining <= 0) {
-        lastError = new Error('Quote refresh timed out');
-        break;
-      }
-
+      if (this.abortController?.signal.aborted || Date.now() >= deadline) break;
       try {
         // Update parameters if this is a parameter change trigger
         const params = trigger.type === 'parameter-change' 
           ? { ...this.lastParams, ...trigger.params }
           : this.lastParams;
 
-        const quotes = await this.fetchWithTimeout(params, Math.min(this.options.providerTimeoutMs, remaining));
+        const quotes = await this.fetchWithTimeout(params, deadline - Date.now());
 
-        // Validate quotes against registry, canonical assets, freshness and shape
-        const validQuotes = this.validateQuotes(quotes);
+        // Validate quotes
+        this.validateQuotes(quotes);
 
-        if (validQuotes.length === 0) {
-          throw new Error('No valid quotes available from provider');
+        // Reject expired quotes returned by providers; fail closed if none are usable.
+        const freshQuotes = this.filterFreshQuotes(quotes);
+        if (freshQuotes.length === 0) {
+          throw new Error('No valid, unexpired quotes returned by providers');
         }
 
-        return validQuotes;
+        const registry = this.options.registry;
+        return registry ? freshQuotes.map(quote => ({
+          ...quote,
+          sourceToken: registry.normalize(quote.sourceChain, quote.sourceToken),
+          destinationToken: registry.normalize(quote.destinationChain, quote.destinationToken),
+        })) : freshQuotes;
 
       } catch (error) {
         lastError = error as Error;
         
         if (attempt < this.config.maxRetries) {
-          // Exponential backoff, bounded by the cycle deadline
+          // Exponential backoff
           const delay = this.config.retryDelayMs * Math.pow(2, attempt - 1);
-          if (Date.now() + delay >= cycleDeadline) {
-            break;
-          }
+          if (delay >= deadline - Date.now()) break;
           await new Promise(resolve => setTimeout(resolve, delay));
           
           this.setState({
@@ -280,53 +332,73 @@ export class QuoteRefreshEngine extends EventEmitter {
   }
 
   /**
-   * Invoke the provider with a hard timeout and abort signal.
+   * Bound provider fetch time with an explicit timeout so a hung provider
+   * cannot stall refresh indefinitely.
    */
-  private async fetchWithTimeout(
-    params: Record<string, any>,
-    timeoutMs: number
-  ): Promise<NormalizedQuote[]> {
-    const controller = new AbortController();
-    const parentSignal = this.abortController?.signal;
+  private async fetchWithTimeout(params: Record<string, any>, remainingMs: number): Promise<NormalizedQuote[]> {
+    const timeoutMs = Math.min(this.config.fetchTimeoutMs || remainingMs, remainingMs);
+    const timeoutController = new AbortController();
+    const externalSignal = this.abortController?.signal;
 
-    const onParentAbort = () => controller.abort();
-    if (parentSignal) {
-      if (parentSignal.aborted) {
-        controller.abort();
+    const onExternalAbort = () => timeoutController.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        timeoutController.abort();
       } else {
-        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
       }
     }
 
-    let timer: NodeJS.Timeout | null = null;
+    let timeoutHandle: NodeJS.Timeout | null = null;
     const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        this.emitTelemetry({
-          type: 'provider-timeout',
-          timestamp: Date.now(),
-          reason: 'provider-timeout'
-        });
-        reject(new Error('Quote provider timed out'));
+      timeoutHandle = setTimeout(() => {
+        timeoutController.abort();
+        reject(new Error(`Quote fetch timed out after ${timeoutMs}ms`));
       }, timeoutMs);
     });
 
     try {
-      return await Promise.race([
-        this.fetchQuotesFn(params, { signal: controller.signal }),
-        timeoutPromise
-      ]);
+      const fetchPromise = this.fetchQuotesFn(params, {
+        signal: timeoutController.signal
+      });
+      return await Promise.race([fetchPromise, timeoutPromise]);
     } finally {
-      if (timer) clearTimeout(timer);
-      if (parentSignal) {
-        parentSignal.removeEventListener('abort', onParentAbort);
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+      }
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
       }
     }
   }
 
   /**
+   * Filter out expired quotes from a provider response.
+   */
+  private filterFreshQuotes(quotes: NormalizedQuote[]): NormalizedQuote[] {
+    const now = Date.now();
+    return quotes.filter(quote => this.isQuoteFresh(quote, now) && this.isQuoteSupported(quote));
+  }
+
+  /**
    * Check if parameters changed significantly
    */
+  private isQuoteSupported(quote: NormalizedQuote): boolean {
+    const registry = this.options.registry;
+    if (!registry) return true;
+    if (!registry.isSupported(quote.sourceChain, quote.sourceToken) ||
+        !registry.isSupported(quote.destinationChain, quote.destinationToken)) {
+      return false;
+    }
+
+    const route = quote.routeIdentity;
+    return !route || (Array.isArray(route.hops) && route.hops.every(hop =>
+      hop?.sourceAsset && hop?.destinationAsset &&
+      registry.isSupported(hop.sourceAsset.chainId, hop.sourceAsset.address) &&
+      registry.isSupported(hop.destinationAsset.chainId, hop.destinationAsset.address)
+    ));
+  }
+
   private hasSignificantChange(newParams?: Record<string, any>): boolean {
     if (!newParams) return false;
     
@@ -342,147 +414,41 @@ export class QuoteRefreshEngine extends EventEmitter {
   }
 
   /**
-   * Validate quotes data structure, freshness, registry support and canonical
-   * asset normalization. Malformed, stale or unsupported quotes are rejected
-   * (never silently selected as a fallback route).
+   * Validate quotes data structure
    */
-  private validateQuotes(quotes: NormalizedQuote[]): NormalizedQuote[] {
+  private validateQuotes(quotes: NormalizedQuote[]): void {
     if (!Array.isArray(quotes)) {
-      throw new Error('Malformed provider response: expected an array of quotes');
+      throw new Error('Invalid quote response: expected an array');
     }
 
-    const now = Date.now();
-    const valid: NormalizedQuote[] = [];
-
-    for (const quote of quotes) {
-      const rejection = this.getRejectionReason(quote, now);
-      if (rejection) {
-        this.emitTelemetry({
-          type: 'quote-rejected',
-          timestamp: now,
-          provider: quote && typeof quote.bridgeName === 'string' ? quote.bridgeName : undefined,
-          reason: rejection
-        });
-        continue;
+    quotes.forEach(quote => {
+      if (!quote || !quote.id || !quote.bridgeName || !quote.outputAmount) {
+        throw new Error('Invalid quote format: missing required fields');
       }
-      valid.push(this.normalizeQuote(quote));
-    }
 
-    return valid;
-  }
-
-  /**
-   * Returns a sanitized rejection reason, or null if the quote is acceptable.
-   */
-  private getRejectionReason(quote: NormalizedQuote, now: number): string | null {
-    if (!quote || typeof quote !== 'object') {
-      return 'malformed-quote';
-    }
-    if (!quote.id || !quote.bridgeName || !quote.outputAmount) {
-      return 'missing-required-fields';
-    }
-    if (typeof quote.outputAmount !== 'string' && typeof quote.outputAmount !== 'number') {
-      return 'invalid-output-amount';
-    }
-    if (Number(quote.outputAmount) <= 0 || Number.isNaN(Number(quote.outputAmount))) {
-      return 'non-positive-output-amount';
-    }
-
-    // Freshness / validity window
-    const expiresAt = (quote as any).expiresAt ?? (quote as any).validUntil;
-    if (expiresAt !== undefined) {
-      const expiry = typeof expiresAt === 'number' ? expiresAt : Date.parse(String(expiresAt));
-      if (Number.isNaN(expiry) || expiry <= now) {
-        return 'stale-quote';
-      }
-    } else if ((quote as any).timestamp !== undefined) {
-      const ts = typeof (quote as any).timestamp === 'number'
-        ? (quote as any).timestamp
-        : Date.parse(String((quote as any).timestamp));
-      if (Number.isNaN(ts) || now - ts > this.options.maxQuoteAgeMs) {
-        return 'stale-quote';
-      }
-    }
-
-    // Registry validation for every hop
-    if (this.options.registry) {
-      const hops = this.extractHops(quote);
-      for (const hop of hops) {
-        if (!this.options.registry.isSupported(hop.chainId, hop.asset)) {
-          return 'unsupported-asset';
+      const expiresAt = (quote as any).expiresAt;
+      if (expiresAt !== undefined && expiresAt !== null) {
+        const expiryMs = typeof expiresAt === 'number' ? expiresAt : Date.parse(String(expiresAt));
+        if (!Number.isFinite(expiryMs)) {
+          throw new Error('Invalid quote format: malformed expiresAt');
         }
       }
-    }
-
-    return null;
+    });
   }
 
   /**
-   * Extract chain/asset hops from a quote for registry validation.
+   * Record sanitized refresh telemetry (no secrets or raw params).
    */
-  private extractHops(quote: NormalizedQuote): Array<{ chainId: string | number; asset: string }> {
-    const hops: Array<{ chainId: string | number; asset: string }> = [];
-    const q = quote as any;
-
-    if (q.sourceChain !== undefined && q.sourceToken !== undefined) {
-      hops.push({ chainId: q.sourceChain, asset: q.sourceToken });
-    }
-    if (q.destinationChain !== undefined && q.destinationToken !== undefined) {
-      hops.push({ chainId: q.destinationChain, asset: q.destinationToken });
-    }
-    if (Array.isArray(q.hops)) {
-      for (const hop of q.hops) {
-        if (hop && hop.chainId !== undefined && hop.asset !== undefined) {
-          hops.push({ chainId: hop.chainId, asset: hop.asset });
-        }
-      }
-    }
-    return hops;
+  private recordTelemetry(telemetry: QuoteRefreshTelemetry): void {
+    this.lastTelemetry = telemetry;
+    this.emit('telemetry', telemetry);
   }
 
   /**
-   * Normalize native/wrapped-native asset identifiers on a quote so downstream
-   * consumers see a single canonical representation.
+   * Get the most recent sanitized telemetry record.
    */
-  private normalizeQuote(quote: NormalizedQuote): NormalizedQuote {
-    if (!this.options.registry) return quote;
-    const q = quote as any;
-    const normalized: any = { ...q };
-
-    if (q.sourceChain !== undefined && q.sourceToken !== undefined) {
-      normalized.sourceToken = this.options.registry.normalize(q.sourceChain, q.sourceToken);
-    }
-    if (q.destinationChain !== undefined && q.destinationToken !== undefined) {
-      normalized.destinationToken = this.options.registry.normalize(q.destinationChain, q.destinationToken);
-    }
-    if (Array.isArray(q.hops)) {
-      normalized.hops = q.hops.map((hop: any) =>
-        hop && hop.chainId !== undefined && hop.asset !== undefined
-          ? { ...hop, asset: this.options.registry!.normalize(hop.chainId, hop.asset) }
-          : hop
-      );
-    }
-    return normalized as NormalizedQuote;
-  }
-
-  /**
-   * Emit sanitized telemetry (never includes secrets or raw provider payloads).
-   */
-  private emitTelemetry(event: QuoteRefreshTelemetryEvent): void {
-    if (this.options.onTelemetry) {
-      this.options.onTelemetry(event);
-    }
-    this.emit('telemetry', event);
-  }
-
-  private sanitizeReason(error: unknown): string {
-    if (error instanceof Error) {
-      if (/timeout|timed out/i.test(error.message)) return 'timeout';
-      if (/abort/i.test(error.message)) return 'aborted';
-      if (/malformed/i.test(error.message)) return 'malformed-response';
-      if (/valid quotes/i.test(error.message)) return 'no-valid-quotes';
-    }
-    return 'provider-error';
+  public getLastTelemetry(): QuoteRefreshTelemetry | null {
+    return this.lastTelemetry ? { ...this.lastTelemetry } : null;
   }
 
   /**
@@ -494,10 +460,14 @@ export class QuoteRefreshEngine extends EventEmitter {
   }
 
   /**
-   * Get current state
+   * Get current state. Cached quotes are filtered so expired entries are
+   * never exposed to callers.
    */
   public getState(): RefreshState {
-    return { ...this.state };
+    return {
+      ...this.state,
+      quotes: this.getValidCachedQuotes()
+    };
   }
 
   /**
@@ -526,6 +496,7 @@ export class QuoteRefreshEngine extends EventEmitter {
     }
     
     this.refreshQueue = [];
+    this.lastTelemetry = null;
     this.removeAllListeners();
   }
 }

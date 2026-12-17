@@ -127,6 +127,31 @@ export interface NormalizedQuote {
   riskFactors: string[]; // human-readable reasons driving the risk level
   timestamp: number;
   expiresAt: number;
+  /** Stable identity of the route this quote was produced for. */
+  routeId: string;
+  /** When the quote was issued (ms since epoch). */
+  issuedAt: number;
+  /** Explicit, display-ready estimate breakdown. */
+  estimate: QuoteEstimate;
+}
+
+export interface QuoteEstimate {
+  /** Principal amount sent by the user, in source token units. */
+  principal: string;
+  /** Bridge/provider fee, in source token units. */
+  bridgeFee: string;
+  /** Estimated gas cost, in source token units. */
+  gasFee: string;
+  /** Slippage applied to the output, in source token units. */
+  slippage: string;
+  /** Minimum amount the user is guaranteed to receive, in destination token units. */
+  minimumReceived: string;
+  /** Total fees (bridge + gas) in source token units. */
+  totalFees: string;
+  /** Units for the source-side amounts (principal, bridgeFee, gasFee, slippage, totalFees). */
+  sourceToken: string;
+  /** Units for the destination-side amount (minimumReceived). */
+  destinationToken: string;
 }
 
 /**
@@ -172,6 +197,8 @@ export interface QuoteRefreshConfig {
   intervalMs?: number; // default 15 seconds
   autoRefresh?: boolean; // enable/disable auto-refresh
   maxRetries?: number; // maximum retry attempts
+  fetchTimeoutMs?: number;
+  quoteTtlMs?: number;
   retryDelayMs?: number; // delay between retries
   onRefresh?: (quotes: NormalizedQuote[]) => void;
   onError?: (error: Error) => void;
