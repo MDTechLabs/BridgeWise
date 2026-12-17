@@ -4,12 +4,26 @@ export interface QuoteExpirationCountdownProps {
   expiresAt: string | number | Date; // ISO string, unix ms, or Date
   onExpire?: () => void;
   onRefresh?: () => void;
+  /** Called whenever the quote's executability changes (e.g. becomes stale/expired). */
+  onValidityChange?: (valid: boolean) => void;
+  /** Maximum allowed validity window in seconds; quotes expiring beyond this are treated as stale. */
+  maxValiditySeconds?: number;
   className?: string;
 }
 
-type Status = "healthy" | "warning" | "critical" | "expired";
+type Status = "healthy" | "warning" | "critical" | "expired" | "stale";
 
-function getStatus(secondsLeft: number): Status {
+const DEFAULT_MAX_VALIDITY_SECONDS = 600;
+
+function parseExpiry(expiresAt: string | number | Date): number {
+  if (expiresAt instanceof Date) return expiresAt.getTime();
+  if (typeof expiresAt === "number") return expiresAt;
+  const parsed = new Date(expiresAt).getTime();
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
+function getStatus(secondsLeft: number, stale: boolean): Status {
+  if (stale) return "stale";
   if (secondsLeft <= 0) return "expired";
   if (secondsLeft <= 10) return "critical";
   if (secondsLeft <= 30) return "warning";
@@ -27,18 +41,32 @@ export function QuoteExpirationCountdown({
   expiresAt,
   onExpire,
   onRefresh,
+  onValidityChange,
+  maxValiditySeconds = DEFAULT_MAX_VALIDITY_SECONDS,
   className = "",
 }: QuoteExpirationCountdownProps) {
+  const expiryMs = parseExpiry(expiresAt);
+  const isStale = !Number.isFinite(expiryMs) || expiryMs - Date.now() > maxValiditySeconds * 1000;
+
   const getSecondsLeft = useCallback(() => {
-    const expiry = new Date(expiresAt).getTime();
-    return Math.max(0, Math.floor((expiry - Date.now()) / 1000));
-  }, [expiresAt]);
+    if (!Number.isFinite(expiryMs)) return 0;
+    return Math.max(0, Math.floor((expiryMs - Date.now()) / 1000));
+  }, [expiryMs]);
 
   const [secondsLeft, setSecondsLeft] = useState(getSecondsLeft);
-  const status = getStatus(secondsLeft);
+  const status = getStatus(secondsLeft, isStale);
+  const isExecutable = status === "healthy" || status === "warning" || status === "critical";
+
+  useEffect(() => {
+    onValidityChange?.(isExecutable);
+  }, [isExecutable, onValidityChange]);
 
   useEffect(() => {
     setSecondsLeft(getSecondsLeft());
+    if (!Number.isFinite(expiryMs)) {
+      onExpire?.();
+      return;
+    }
     const interval = setInterval(() => {
       const s = getSecondsLeft();
       setSecondsLeft(s);
@@ -48,7 +76,92 @@ export function QuoteExpirationCountdown({
       }
     }, 1000);
     return () => clearInterval(interval);
-  }, [expiresAt, getSecondsLeft, onExpire]);
+  }, [expiryMs, getSecondsLeft, onExpire]);
+======
+
+<<<<<<<< SEARCH
+    expired: {
+      label: "Quote expired",
+      color: "bw-countdown--expired",
+      icon: "✕",
+    },
+  };
+
+  const cfg = statusConfig[status];
+  const progress =
+    status === "expired"
+      ? 0
+      : Math.min(1, secondsLeft / Math.max(1, getSecondsLeft() + 1));
+=======
+    expired: {
+      label: "Quote expired",
+      color: "bw-countdown--expired",
+      icon: "✕",
+    },
+    stale: {
+      label: "Quote stale",
+      color: "bw-countdown--expired",
+      icon: "✕",
+    },
+  };
+
+  const cfg = statusConfig[status];
+  const progress =
+    status === "expired" || status === "stale"
+      ? 0
+      : Math.min(1, secondsLeft / Math.max(1, getSecondsLeft() + 1));
+======
+
+<<<<<<<< SEARCH
+        {(status === "expired" || status === "critical") && onRefresh && (
+          <button
+            className="bw-countdown__refresh"
+            onClick={onRefresh}
+            title="Refresh quote"
+            aria-label="Refresh quote"
+          >
+            ↺
+          </button>
+        )}
+      </div>
+=======
+        {(status === "expired" || status === "stale" || status === "critical") && onRefresh && (
+          <button
+            className="bw-countdown__refresh"
+            onClick={onRefresh}
+            title="Refresh quote"
+            aria-label="Refresh quote"
+          >
+            ↺
+          </button>
+        )}
+      </div>
+      {!isExecutable && (
+        <span className="bw-countdown__blocked" role="alert">
+          Execution blocked: refresh the quote before continuing.
+        </span>
+      )}
+======
+
+<<<<<<<< SEARCH
+        @keyframes bw-pulse {
+          from { border-color: #dc262644; }
+          to   { border-color: #dc2626cc; }
+        }
+=======
+        .bw-countdown__blocked {
+          display: inline-block;
+          margin-left: 8px;
+          font-family: system-ui, sans-serif;
+          font-size: 11px;
+          font-weight: 600;
+          color: #dc2626;
+        }
+
+        @keyframes bw-pulse {
+          from { border-color: #dc262644; }
+          to   { border-color: #dc2626cc; }
+        }
 
   const statusConfig = {
     healthy: {

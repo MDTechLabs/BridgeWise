@@ -17,6 +17,213 @@
 import { GraphEdge, GraphNode, PathResult, RoutingOptions, RoutingStrategy } from "./types";
 
 /**
+ * Supported chain/asset registry entry. External provider data is untrusted and
+ * must be validated against this registry before a hop can be used.
+ */
+export interface SupportedAsset {
+  chainId: string;
+  /** Canonical asset identifier (e.g. "USDC", "ETH"). */
+  symbol: string;
+  /** Native assets are the chain's gas token; wrapped-native are their ERC20/SEP-41 form. */
+  kind: "native" | "wrapped-native" | "token";
+  /** Canonical contract address for non-native assets. */
+  address?: string;
+  decimals: number;
+  /** Optional canonical identifier of the wrapped form of a native asset. */
+  wrappedSymbol?: string;
+}
+
+export interface SupportedChain {
+  chainId: string;
+  /** Native gas token symbol, e.g. "ETH", "XLM". */
+  nativeSymbol: string;
+  /** Wrapped form of the native token, e.g. "WETH". */
+  wrappedNativeSymbol?: string;
+  assets: SupportedAsset[];
+}
+
+export interface AssetRegistry {
+  chains: SupportedChain[];
+}
+
+export interface HopValidationIssue {
+  edgeId?: string;
+  sourceNode: string;
+  targetNode: string;
+  reason: string;
+}
+
+export interface PathValidationMetadata {
+  routeId: string;
+  validFrom: number;
+  validUntil: number;
+  validatedAt: number;
+  hops: Array<{
+    edgeId: string;
+    sourceNode: string;
+    targetNode: string;
+    sourceChainId: string;
+    targetChainId: string;
+    sourceAsset: string;
+    targetAsset: string;
+    provider: string;
+    validUntil: number;
+  }>;
+}
+
+const NATIVE_ALIASES = new Set(["native", "gas", "eth", "xlm", "sol", "matic", "bnb", "avax"]);
+const WRAPPED_ALIASES = new Set(["wrapped", "weth", "wrapped-native", "wrappednative", "wxlm", "wsol"]);
+
+/**
+ * Normalizes a node identifier of the form `ASSET:chain` (or `ASSET:chain:address`).
+ * Native and wrapped-native identifiers are canonicalized so that equivalent
+ * representations (e.g. `native:ethereum`, `ETH:ethereum`, `WETH:ethereum`) resolve
+ * to the same canonical asset symbol.
+ */
+export function normalizeNodeId(nodeId: string, registry?: AssetRegistry): string {
+  const parts = nodeId.split(":");
+  if (parts.length < 2) {
+    return nodeId;
+  }
+  const rawAsset = parts[0].trim();
+  const chainId = parts[1].trim().toLowerCase();
+  const rest = parts.slice(2);
+
+  let asset = rawAsset;
+  const lower = rawAsset.toLowerCase();
+
+  if (registry) {
+    const chain = registry.chains.find((c) => c.chainId.toLowerCase() === chainId);
+    if (chain) {
+      if (NATIVE_ALIASES.has(lower) || lower === chain.nativeSymbol.toLowerCase()) {
+        asset = chain.nativeSymbol;
+      } else if (
+        WRAPPED_ALIASES.has(lower) ||
+        (chain.wrappedNativeSymbol && lower === chain.wrappedNativeSymbol.toLowerCase())
+      ) {
+        asset = chain.wrappedNativeSymbol ?? rawAsset;
+      }
+    }
+  } else {
+    if (NATIVE_ALIASES.has(lower)) {
+      asset = "NATIVE";
+    } else if (WRAPPED_ALIASES.has(lower)) {
+      asset = "WRAPPED_NATIVE";
+    }
+  }
+
+  return [asset, chainId, ...rest].join(":");
+}
+
+function parseNode(nodeId: string): { asset: string; chainId: string; address?: string } | null {
+  const parts = nodeId.split(":");
+  if (parts.length < 2) {
+    return null;
+  }
+  const asset = parts[0].trim();
+  const chainId = parts[1].trim().toLowerCase();
+  const address = parts.length > 2 ? parts.slice(2).join(":") : undefined;
+  if (!asset || !chainId) {
+    return null;
+  }
+  return { asset, chainId, address };
+}
+
+/**
+ * Validates a single hop against the supported chain/asset registry.
+ * Returns a list of issues; an empty list means the hop is valid.
+ */
+export function validateHop(
+  edge: GraphEdge,
+  registry: AssetRegistry,
+  now: number = Date.now(),
+): HopValidationIssue[] {
+  const issues: HopValidationIssue[] = [];
+  const push = (reason: string) =>
+    issues.push({ edgeId: edge.id, sourceNode: edge.sourceNode, targetNode: edge.targetNode, reason });
+
+  if (!edge || typeof edge !== "object") {
+    push("malformed edge");
+    return issues;
+  }
+  if (typeof edge.provider !== "string" || edge.provider.trim().length === 0) {
+    push("malformed provider");
+  }
+  if (typeof edge.fee !== "number" || !Number.isFinite(edge.fee) || edge.fee < 0) {
+    push("invalid fee");
+  }
+  if (typeof edge.latencyMs !== "number" || !Number.isFinite(edge.latencyMs) || edge.latencyMs < 0) {
+    push("invalid latency");
+  }
+  if (typeof edge.liquidity !== "number" || !Number.isFinite(edge.liquidity)) {
+    push("invalid liquidity");
+  }
+  if (edge.validUntil !== undefined) {
+    if (typeof edge.validUntil !== "number" || !Number.isFinite(edge.validUntil)) {
+      push("invalid validity window");
+    } else if (edge.validUntil <= now) {
+      push("expired validity window");
+    }
+  }
+
+  const source = parseNode(edge.sourceNode);
+  const target = parseNode(edge.targetNode);
+  if (!source || !target) {
+    push("malformed node identifier");
+    return issues;
+  }
+
+  const sourceChain = registry.chains.find((c) => c.chainId.toLowerCase() === source.chainId);
+  const targetChain = registry.chains.find((c) => c.chainId.toLowerCase() === target.chainId);
+  if (!sourceChain) {
+    push(`unsupported source chain: ${source.chainId}`);
+  }
+  if (!targetChain) {
+    push(`unsupported target chain: ${target.chainId}`);
+  }
+  if (!sourceChain || !targetChain) {
+    return issues;
+  }
+
+  const findAsset = (chain: SupportedChain, asset: string, address?: string): SupportedAsset | undefined => {
+    const lower = asset.toLowerCase();
+    return chain.assets.find((a) => {
+      if (address && a.address && a.address.toLowerCase() === address.toLowerCase()) {
+        return true;
+      }
+      if (a.symbol.toLowerCase() === lower) {
+        return true;
+      }
+      if (a.kind === "native" && NATIVE_ALIASES.has(lower)) {
+        return true;
+      }
+      if (a.kind === "wrapped-native" && WRAPPED_ALIASES.has(lower)) {
+        return true;
+      }
+      return false;
+    });
+  };
+
+  const sourceAsset = findAsset(sourceChain, source.asset, source.address);
+  const targetAsset = findAsset(targetChain, target.asset, target.address);
+  if (!sourceAsset) {
+    push(`unsupported source asset: ${source.asset} on ${source.chainId}`);
+  }
+  if (!targetAsset) {
+    push(`unsupported target asset: ${target.asset} on ${target.chainId}`);
+  }
+  if (sourceAsset && (!Number.isInteger(sourceAsset.decimals) || sourceAsset.decimals < 0 || sourceAsset.decimals > 36)) {
+    push(`invalid decimals for source asset: ${sourceAsset.symbol}`);
+  }
+  if (targetAsset && (!Number.isInteger(targetAsset.decimals) || targetAsset.decimals < 0 || targetAsset.decimals > 36)) {
+    push(`invalid decimals for target asset: ${targetAsset.symbol}`);
+  }
+
+  return issues;
+}
+=======
+
+/**
  * Priority queue entry for Dijkstra's algorithm.
  */
 interface DistantNode {
@@ -51,16 +258,50 @@ function edgeWeight(edge: GraphEdge, strategy: RoutingStrategy, options: Routing
  */
 export class PathFinder {
   private readonly edges: Map<string, GraphEdge[]> = new Map();
+  private readonly rejected: HopValidationIssue[] = [];
+  private registry?: AssetRegistry;
+
+  constructor(registry?: AssetRegistry) {
+    this.registry = registry;
+  }
 
   /**
-   * Add an edge to the routing graph.
+   * Set or replace the supported chain/asset registry used to validate hops.
+   */
+  setRegistry(registry: AssetRegistry): void {
+    this.registry = registry;
+  }
+
+  /**
+   * Returns the hops rejected during validation (for telemetry / diagnostics).
+   */
+  getRejectedHops(): HopValidationIssue[] {
+    return [...this.rejected];
+  }
+
+  /**
+   * Add an edge to the routing graph. When a registry is configured, the hop is
+   * validated against it and rejected hops are never added (fail closed).
    */
   addEdge(edge: GraphEdge): void {
-    const key = edge.sourceNode;
+    if (this.registry) {
+      const issues = validateHop(edge, this.registry);
+      if (issues.length > 0) {
+        this.rejected.push(...issues);
+        return;
+      }
+    }
+    const normalized: GraphEdge = {
+      ...edge,
+      sourceNode: this.registry ? normalizeNodeId(edge.sourceNode, this.registry) : edge.sourceNode,
+      targetNode: this.registry ? normalizeNodeId(edge.targetNode, this.registry) : edge.targetNode,
+    };
+    const key = normalized.sourceNode;
     const existing = this.edges.get(key) ?? [];
-    existing.push(edge);
+    existing.push(normalized);
     this.edges.set(key, existing);
   }
+=======
 
   /**
    * Add multiple edges at once.
@@ -112,6 +353,11 @@ export class PathFinder {
   ): PathResult[] {
     const results: PathResult[] = [];
     const maxHops = options.maxHops ?? 5;
+    const now = options.now ?? Date.now();
+    const normalizedSource = this.registry ? normalizeNodeId(sourceNodeId, this.registry) : sourceNodeId;
+    const normalizedTarget = this.registry ? normalizeNodeId(targetNodeId, this.registry) : targetNodeId;
+    sourceNodeId = normalizedSource;
+    targetNodeId = normalizedTarget;
 
     // Dijkstra's algorithm
     const distances: Map<string, number> = new Map();
@@ -137,8 +383,10 @@ export class PathFinder {
 
       if (current.nodeId === targetNodeId) {
         const path = current.path;
-        const result = this.buildPathResult(path);
-        results.push(result);
+        if (this.validatePath(path, now)) {
+          const result = this.buildPathResult(path, now);
+          results.push(result);
+        }
         if (results.length >= maxResults) {
           break;
         }
@@ -168,6 +416,13 @@ export class PathFinder {
         if ((hops.get(current.nodeId) ?? 0) >= maxHops) {
           continue;
         }
+        if (this.registry) {
+          const issues = validateHop(edge, this.registry, now);
+          if (issues.length > 0) {
+            this.rejected.push(...issues);
+            continue;
+          }
+        }
 
         const weight = edgeWeight(edge, options.strategy, options);
         const newDistance = current.distance + weight;
@@ -190,12 +445,68 @@ export class PathFinder {
   }
 
   /**
-   * Convert a path of edges into a PathResult.
+   * Re-validates every hop of a candidate path against the registry and the
+   * current time. Returns false if any hop is invalid (fail closed).
    */
-  private buildPathResult(path: GraphEdge[]): PathResult {
+  private validatePath(path: GraphEdge[], now: number): boolean {
+    if (path.length === 0) {
+      return false;
+    }
+    if (!this.registry) {
+      return true;
+    }
+    for (const edge of path) {
+      const issues = validateHop(edge, this.registry, now);
+      if (issues.length > 0) {
+        this.rejected.push(...issues);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Convert a path of edges into a PathResult, including route identity and
+   * validity metadata.
+   */
+  private buildPathResult(path: GraphEdge[], now: number = Date.now()): PathResult {
     const totalFee = path.reduce((sum, e) => sum + e.fee, 0);
     const totalLatencyMs = path.reduce((sum, e) => sum + e.latencyMs, 0);
     const providers = [...new Set(path.map((e) => e.provider))];
+
+    const validUntils = path
+      .map((e) => e.validUntil)
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    const validUntil = validUntils.length > 0 ? Math.min(...validUntils) : now + 60_000;
+    const validFrom = now;
+
+    const routeId = path
+      .map((e) => `${e.id ?? `${e.sourceNode}->${e.targetNode}`}:${e.provider}`)
+      .join("|");
+
+    const hops = path.map((e) => {
+      const source = parseNode(e.sourceNode);
+      const target = parseNode(e.targetNode);
+      return {
+        edgeId: e.id ?? `${e.sourceNode}->${e.targetNode}`,
+        sourceNode: e.sourceNode,
+        targetNode: e.targetNode,
+        sourceChainId: source?.chainId ?? "",
+        targetChainId: target?.chainId ?? "",
+        sourceAsset: source?.asset ?? "",
+        targetAsset: target?.asset ?? "",
+        provider: e.provider,
+        validUntil: e.validUntil ?? validUntil,
+      };
+    });
+
+    const validation: PathValidationMetadata = {
+      routeId,
+      validFrom,
+      validUntil,
+      validatedAt: now,
+      hops,
+    };
 
     return {
       path,
@@ -204,6 +515,10 @@ export class PathFinder {
       totalHops: path.length,
       providers,
       score: totalFee + totalLatencyMs / 60000,
+      routeId,
+      validFrom,
+      validUntil,
+      validation,
     };
   }
 }

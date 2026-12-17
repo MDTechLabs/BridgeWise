@@ -311,3 +311,186 @@ export interface ReconciliationStats {
   lastRunAt: number | null;
   lastRunDurationMs: number | null;
 }
+
+/**
+ * Canonical asset identifier used for route validation and quote comparison.
+ *
+ * Native assets are normalised to a single canonical form per chain (for
+ * example `native` on EVM chains, `native` on Soroban, `native` on Solana)
+ * while wrapped-native assets are identified by their canonical contract
+ * address. The relayer treats every provider-supplied identifier as untrusted
+ * and must resolve it through the supported asset registry before use.
+ */
+export interface CanonicalAssetId {
+  /** Chain the asset lives on. */
+  chainId: string;
+  /** Canonical symbol, e.g. `ETH`, `USDC`, `XLM`. */
+  symbol: string;
+  /** Canonical contract address, or `native` for the chain's native asset. */
+  address: string;
+  /** Number of decimals used for base-unit conversion. */
+  decimals: number;
+  /** True when the asset is the chain's native asset (not an ERC-20/SPL/SAC token). */
+  isNative: boolean;
+  /** True when the asset is the wrapped form of the chain's native asset. */
+  isWrappedNative: boolean;
+}
+
+/** A single hop of a route, validated against the supported asset registry. */
+export interface RouteHop {
+  sourceChainId: string;
+  destinationChainId: string;
+  sourceAsset: CanonicalAssetId;
+  destinationAsset: CanonicalAssetId;
+  /** Bridge/protocol identifier that services this hop. */
+  bridge: string;
+  /** Contract target that must be called for this hop. */
+  targetContract: string;
+  /** Minimum amount out for this hop, in destination asset base units. */
+  minAmountOut: string;
+  /** Estimated fee for this hop, in source asset base units. */
+  fee: string;
+}
+
+/**
+ * Stable identity for a route. Two quotes with the same route identity are
+ * directly comparable; any difference in hops, assets or bridge invalidates
+ * the identity.
+ */
+export interface RouteIdentity {
+  /** Deterministic hash over the canonical route (hops, assets, bridges). */
+  id: string;
+  hops: RouteHop[];
+}
+
+/** Time-bounded validity window for a quote. */
+export interface QuoteValidityWindow {
+  /** Wall-clock time the quote was produced. */
+  issuedAt: number;
+  /** Wall-clock time after which the quote must not be executed. */
+  expiresAt: number;
+}
+
+/** Structured outcome of a quote provider call. */
+export type QuoteProviderResult =
+  | {
+      kind: 'ok';
+      quote: ProviderQuote;
+      /** Time spent waiting for the provider, in milliseconds. */
+      latencyMs: number;
+    }
+  | {
+      kind: 'timeout';
+      /** Provider that timed out. */
+      provider: string;
+      /** Configured timeout budget, in milliseconds. */
+      timeoutMs: number;
+      /** Time spent waiting before giving up, in milliseconds. */
+      elapsedMs: number;
+    }
+  | {
+      kind: 'error';
+      provider: string;
+      /** Machine-readable error code, e.g. `malformed-response`, `low-liquidity`. */
+      code: QuoteProviderErrorCode;
+      message: string;
+      retryable: boolean;
+    };
+
+export type QuoteProviderErrorCode =
+  | 'malformed-response'
+  | 'unsupported-chain'
+  | 'unsupported-asset'
+  | 'low-liquidity'
+  | 'rate-limited'
+  | 'network-error'
+  | 'unknown';
+
+/** Raw quote as returned by an external provider. Treated as untrusted input. */
+export interface ProviderQuote {
+  provider: string;
+  routeId?: string;
+  hops: Array<{
+    sourceChainId: string;
+    destinationChainId: string;
+    sourceAsset: string;
+    destinationAsset: string;
+    bridge: string;
+    targetContract: string;
+    amountIn: string;
+    amountOut: string;
+    minAmountOut: string;
+    fee: string;
+  }>;
+  /** Estimated gas cost, in source chain native asset base units. */
+  gasEstimate?: string;
+  /** Slippage tolerance in basis points. */
+  slippageBps?: number;
+  /** Provider-supplied expiry, if any. */
+  expiresAt?: number;
+}
+
+/** Normalised, validated quote ready for comparison and execution. */
+export interface NormalizedQuote {
+  route: RouteIdentity;
+  provider: string;
+  /** Principal amount sent, in source asset base units. */
+  principal: string;
+  /** Total fees, in source asset base units. */
+  fees: string;
+  /** Estimated gas, in source chain native asset base units. */
+  gas: string;
+  /** Minimum amount received, in destination asset base units. */
+  minReceived: string;
+  /** Slippage tolerance in basis points. */
+  slippageBps: number;
+  validity: QuoteValidityWindow;
+}
+
+/** Snapshot of a quote comparison, used for regression testing. */
+export interface QuoteComparisonSnapshot {
+  /** Schema version of the snapshot format. */
+  version: number;
+  /** Deterministic identifier of the comparison input. */
+  id: string;
+  /** Route identity the snapshot was produced for. */
+  routeId: string;
+  /** Timestamp the snapshot was captured. */
+  capturedAt: number;
+  /** Normalised quotes included in the comparison, keyed by provider. */
+  quotes: NormalizedQuote[];
+  /** Provider failures observed during the comparison. */
+  failures: QuoteProviderResult[];
+  /** Selected provider, or `null` when no safe route was available. */
+  selectedProvider: string | null;
+  /** Reason the selection was made (or refused). */
+  selectionReason: string;
+}
+
+/** Bounded fallback configuration for quote providers. */
+export interface QuoteProviderTimeoutConfig {
+  /** Per-provider timeout budget, in milliseconds. */
+  timeoutMs: number;
+  /** Overall deadline for the whole comparison, in milliseconds. */
+  overallDeadlineMs: number;
+  /** Maximum number of providers consulted concurrently. */
+  maxConcurrentProviders: number;
+  /** Whether a provider failure may fall back to the next provider. */
+  allowFallback: boolean;
+}
+
+/** Execution-time preconditions revalidated before broadcasting a route. */
+export interface RouteExecutionPreconditions {
+  /** Expected chain ID of the destination chain. */
+  chainId: string;
+  /** Expected contract targets for every hop. */
+  targetContracts: string[];
+  /** Required balance of the source asset, in base units. */
+  requiredBalance: string;
+  /** Required allowance for the source asset, in base units. */
+  requiredAllowance: string;
+  /** Route identity that must still match the quote being executed. */
+  routeId: string;
+  /** Quote validity window that must not have expired. */
+  validity: QuoteValidityWindow;
+}

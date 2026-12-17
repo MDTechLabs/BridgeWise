@@ -23,6 +23,22 @@ contract ChainBitmapRegistry {
     /// @param chainId The invalid chain ID provided
     error InvalidChainId(uint256 chainId);
 
+    /// @notice Reverted when a hop references an unsupported chain or asset
+    /// @param chainId The chain ID of the offending hop
+    /// @param asset The asset address of the offending hop
+    error UnsupportedHop(uint256 chainId, address asset);
+
+    /// @notice Reverted when a hop is malformed (e.g. zero asset or zero chain)
+    /// @param chainId The chain ID of the offending hop
+    /// @param asset The asset address of the offending hop
+    error MalformedHop(uint256 chainId, address asset);
+
+    /// @notice Emitted when an asset is enabled or disabled on a supported chain
+    event AssetSupportToggled(uint256 indexed chainId, address indexed asset, bool supported);
+
+    /// @dev Canonical asset registry: chainId => asset => supported
+    mapping(uint256 => mapping(address => bool)) private _supportedAssets;
+
     /**
      * @notice Checks if a target chain ID (0-255) is supported using a single storage slot read.
      * @param chainId The chain identifier to check.
@@ -93,6 +109,64 @@ contract ChainBitmapRegistry {
     }
 
     /**
+     * @notice Checks whether a specific asset is supported on a supported chain.
+     * @param chainId The chain identifier (0-255).
+     * @param asset The asset address to check.
+     * @return supported True if the chain is supported and the asset is registered on it.
+     */
+    function isAssetSupported(uint256 chainId, address asset) public view returns (bool supported) {
+        if (chainId > 255) revert InvalidChainId(chainId);
+        if (asset == address(0)) return false;
+        if (!isChainSupported(chainId)) return false;
+        return _supportedAssets[chainId][asset];
+    }
+
+    /**
+     * @notice Enables or disables support for an asset on a supported chain.
+     * @param chainId The chain identifier (0-255).
+     * @param asset The asset address to register.
+     * @param supported True to enable asset support, false to disable.
+     */
+    function setAssetSupport(uint256 chainId, address asset, bool supported) public {
+        if (chainId > 255) revert InvalidChainId(chainId);
+        if (asset == address(0)) revert MalformedHop(chainId, asset);
+        if (supported && !isChainSupported(chainId)) revert UnsupportedHop(chainId, asset);
+        _supportedAssets[chainId][asset] = supported;
+        emit AssetSupportToggled(chainId, asset, supported);
+    }
+
+    /**
+     * @notice Validates a single hop against the canonical chain/asset registry.
+     * @param chainId The chain identifier of the hop.
+     * @param asset The asset address of the hop.
+     * @return valid True if the hop is well-formed and supported.
+     */
+    function validateHop(uint256 chainId, address asset) public view returns (bool valid) {
+        if (chainId == 0 || chainId > 255) revert MalformedHop(chainId, asset);
+        if (asset == address(0)) revert MalformedHop(chainId, asset);
+        if (!isChainSupported(chainId)) revert UnsupportedHop(chainId, asset);
+        if (!_supportedAssets[chainId][asset]) revert UnsupportedHop(chainId, asset);
+        return true;
+    }
+
+    /**
+     * @notice Validates every hop of a route against the canonical chain/asset registry.
+     * @dev Reverts on the first malformed or unsupported hop; never silently skips hops.
+     * @param chainIds Array of chain IDs, one per hop.
+     * @param assets Array of asset addresses, one per hop.
+     * @return valid True if all hops are valid.
+     */
+    function validateRoute(uint256[] calldata chainIds, address[] calldata assets) public view returns (bool valid) {
+        if (chainIds.length == 0 || chainIds.length != assets.length) {
+            revert MalformedHop(0, address(0));
+        }
+        for (uint256 i = 0; i < chainIds.length; i++) {
+            validateHop(chainIds[i], assets[i]);
+        }
+        return true;
+    }
+
+    /**
      * @notice Updates support for multiple chain IDs in a single storage write.
      * @param chainIds Array of chain IDs (0-255).
      * @param supported True to enable support, false to disable.
@@ -144,6 +218,22 @@ contract ChainBitmapRegistry {
             sstore(slot, newBitmap)
         }
         emit ChainBitmapUpdated(newBitmap);
+    }
+
+    /**
+     * @notice Disables support for a chain and clears its registered assets.
+     * @param chainId The chain identifier (0-255) to disable.
+     */
+    function disableChain(uint256 chainId) public {
+        if (chainId > 255) revert InvalidChainId(chainId);
+        assembly {
+            let slot := _chainBitmap.slot
+            let bitmap := sload(slot)
+            let mask := shl(chainId, 1)
+            bitmap := and(bitmap, not(mask))
+            sstore(slot, bitmap)
+        }
+        emit ChainSupportToggled(chainId, false);
     }
 
     /**

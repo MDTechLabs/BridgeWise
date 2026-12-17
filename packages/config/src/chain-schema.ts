@@ -14,6 +14,25 @@
 const RPC_URL_REGEX = /^(https?|wss?):\/\/[^\s]+$/i;
 /** 0x-prefixed, 40 hex character EVM address. */
 const EVM_ADDRESS_REGEX = /^0x[a-fA-F0-9]{40}$/;
+/** Canonical native-token sentinel identifier (e.g. ETH, MATIC). */
+const NATIVE_ASSET_SENTINEL = "native";
+/** Canonical wrapped-native asset identifier: `wrapped-native:<0x address>`. */
+const WRAPPED_NATIVE_ASSET_REGEX = /^wrapped-native:0x[a-fA-F0-9]{40}$/;
+/** Maximum supported ERC-20 decimals. */
+const MAX_ASSET_DECIMALS = 36;
+
+export interface SupportedAssetConfig {
+  /** Canonical asset identifier: `native`, `wrapped-native:0x...`, or `erc20:0x...`. */
+  assetId: string;
+  /** Human readable symbol (e.g. ETH, WETH, USDC). */
+  symbol: string;
+  /** Number of decimals for the asset's smallest unit. */
+  decimals: number;
+  /** Whether this asset is the chain's native gas token. */
+  isNative: boolean;
+  /** Whether this asset is the wrapped form of the native token. */
+  isWrappedNative: boolean;
+}
 
 export interface ChainConfig {
   name: string;
@@ -21,6 +40,10 @@ export interface ChainConfig {
   rpcUrl: string;
   bridgeRegistryAddress: string;
   confirmationDepth: number;
+  /** Whether routing/execution is permitted on this chain. Defaults to true. */
+  supported?: boolean;
+  /** Registry of assets supported on this chain. */
+  supportedAssets?: SupportedAssetConfig[];
 }
 
 export interface ValidationIssue {
@@ -41,10 +64,168 @@ const ALLOWED_KEYS: ReadonlyArray<keyof ChainConfig> = [
   "rpcUrl",
   "bridgeRegistryAddress",
   "confirmationDepth",
+  "supported",
+  "supportedAssets",
+];
+
+const ALLOWED_ASSET_KEYS: ReadonlyArray<keyof SupportedAssetConfig> = [
+  "assetId",
+  "symbol",
+  "decimals",
+  "isNative",
+  "isWrappedNative",
 ];
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Normalize a raw asset identifier into its canonical form.
+ *
+ * - `native` / `NATIVE` / `eth` / `0x000...000` (zero address) -> `native`
+ * - `wrapped-native:0x...` / `wrappedNative:0x...` / `weth:0x...` -> `wrapped-native:0x...`
+ * - `erc20:0x...` / bare `0x...` address -> `erc20:0x...`
+ *
+ * Returns `null` when the identifier cannot be normalized.
+ */
+export function normalizeAssetId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+
+  const lower = trimmed.toLowerCase();
+
+  if (
+    lower === NATIVE_ASSET_SENTINEL ||
+    lower === "eth" ||
+    lower === "0x0000000000000000000000000000000000000000"
+  ) {
+    return NATIVE_ASSET_SENTINEL;
+  }
+
+  const wrappedMatch = /^(?:wrapped-native|wrappednative|weth):(0x[a-fA-F0-9]{40})$/.exec(trimmed);
+  if (wrappedMatch) {
+    return `wrapped-native:${wrappedMatch[1].toLowerCase()}`;
+  }
+
+  const erc20Match = /^(?:erc20:)?(0x[a-fA-F0-9]{40})$/.exec(trimmed);
+  if (erc20Match) {
+    return `erc20:${erc20Match[1].toLowerCase()}`;
+  }
+
+  return null;
+}
+
+/** Validate a single supported-asset registry entry. */
+export function validateSupportedAsset(
+  input: unknown,
+  pathPrefix = "supportedAssets"
+): ValidationResult<SupportedAssetConfig> {
+  if (!isObject(input)) {
+    return {
+      success: false,
+      errors: [{ path: pathPrefix, message: "asset entry must be an object" }],
+    };
+  }
+
+  const errors: ValidationIssue[] = [];
+  const { assetId, symbol, decimals, isNative, isWrappedNative } = input;
+
+  const normalized = normalizeAssetId(assetId);
+  if (normalized === null) {
+    errors.push({
+      path: `${pathPrefix}.assetId`,
+      message:
+        "assetId must be a canonical identifier (native, wrapped-native:0x..., or erc20:0x...)",
+    });
+  }
+
+  if (typeof symbol !== "string" || symbol.trim().length === 0) {
+    errors.push({
+      path: `${pathPrefix}.symbol`,
+      message: "symbol is required and must be a non-empty string",
+    });
+  }
+
+  if (
+    typeof decimals !== "number" ||
+    !Number.isInteger(decimals) ||
+    decimals < 0 ||
+    decimals > MAX_ASSET_DECIMALS
+  ) {
+    errors.push({
+      path: `${pathPrefix}.decimals`,
+      message: `decimals must be an integer between 0 and ${MAX_ASSET_DECIMALS}`,
+    });
+  }
+
+  if (typeof isNative !== "boolean") {
+    errors.push({ path: `${pathPrefix}.isNative`, message: "isNative must be a boolean" });
+  }
+
+  if (typeof isWrappedNative !== "boolean") {
+    errors.push({
+      path: `${pathPrefix}.isWrappedNative`,
+      message: "isWrappedNative must be a boolean",
+    });
+  }
+
+  // Consistency checks between the canonical identifier and the flags.
+  if (normalized !== null && typeof isNative === "boolean" && typeof isWrappedNative === "boolean") {
+    if (normalized === NATIVE_ASSET_SENTINEL && !isNative) {
+      errors.push({
+        path: `${pathPrefix}.isNative`,
+        message: "native asset entry must set isNative to true",
+      });
+    }
+    if (normalized !== NATIVE_ASSET_SENTINEL && isNative) {
+      errors.push({
+        path: `${pathPrefix}.isNative`,
+        message: "only the native asset may set isNative to true",
+      });
+    }
+    if (normalized.startsWith("wrapped-native:") && !isWrappedNative) {
+      errors.push({
+        path: `${pathPrefix}.isWrappedNative`,
+        message: "wrapped-native asset entry must set isWrappedNative to true",
+      });
+    }
+    if (!normalized.startsWith("wrapped-native:") && isWrappedNative) {
+      errors.push({
+        path: `${pathPrefix}.isWrappedNative`,
+        message: "only wrapped-native assets may set isWrappedNative to true",
+      });
+    }
+    if (isNative && isWrappedNative) {
+      errors.push({
+        path: `${pathPrefix}.isWrappedNative`,
+        message: "an asset cannot be both native and wrapped-native",
+      });
+    }
+  }
+
+  for (const key of Object.keys(input)) {
+    if (!ALLOWED_ASSET_KEYS.includes(key as keyof SupportedAssetConfig)) {
+      errors.push({ path: `${pathPrefix}.${key}`, message: `unknown field "${key}"` });
+    }
+  }
+
+  if (errors.length > 0 || normalized === null) {
+    return { success: false, errors };
+  }
+
+  return {
+    success: true,
+    data: {
+      assetId: normalized,
+      symbol: symbol as string,
+      decimals: decimals as number,
+      isNative: isNative as boolean,
+      isWrappedNative: isWrappedNative as boolean,
+    },
+    errors: [],
+  };
 }
 
 /** Validate a single chain configuration, returning descriptive field errors. */
@@ -57,7 +238,15 @@ export function validateChainConfig(input: unknown): ValidationResult<ChainConfi
   }
 
   const errors: ValidationIssue[] = [];
-  const { name, chainId, rpcUrl, bridgeRegistryAddress, confirmationDepth } = input;
+  const {
+    name,
+    chainId,
+    rpcUrl,
+    bridgeRegistryAddress,
+    confirmationDepth,
+    supported,
+    supportedAssets,
+  } = input;
 
   if (typeof name !== "string" || name.trim().length === 0) {
     errors.push({ path: "name", message: "name is required and must be a non-empty string" });
@@ -86,6 +275,35 @@ export function validateChainConfig(input: unknown): ValidationResult<ChainConfi
     errors.push({ path: "confirmationDepth", message: "confirmationDepth must be an integer >= 0" });
   }
 
+  if (supported !== undefined && typeof supported !== "boolean") {
+    errors.push({ path: "supported", message: "supported must be a boolean when provided" });
+  }
+
+  const normalizedAssets: SupportedAssetConfig[] = [];
+  if (supportedAssets !== undefined) {
+    if (!Array.isArray(supportedAssets)) {
+      errors.push({ path: "supportedAssets", message: "supportedAssets must be an array" });
+    } else {
+      const seenIds = new Set<string>();
+      supportedAssets.forEach((entry, index) => {
+        const result = validateSupportedAsset(entry, `supportedAssets[${index}]`);
+        if (result.success && result.data) {
+          if (seenIds.has(result.data.assetId)) {
+            errors.push({
+              path: `supportedAssets[${index}].assetId`,
+              message: `duplicate assetId "${result.data.assetId}"`,
+            });
+          } else {
+            seenIds.add(result.data.assetId);
+            normalizedAssets.push(result.data);
+          }
+        } else {
+          errors.push(...result.errors);
+        }
+      });
+    }
+  }
+
   // Reject unknown keys so a typo (e.g. `rcpUrl`) is surfaced, not silently ignored.
   for (const key of Object.keys(input)) {
     if (!ALLOWED_KEYS.includes(key as keyof ChainConfig)) {
@@ -105,6 +323,8 @@ export function validateChainConfig(input: unknown): ValidationResult<ChainConfi
       rpcUrl: rpcUrl as string,
       bridgeRegistryAddress: bridgeRegistryAddress as string,
       confirmationDepth: confirmationDepth as number,
+      supported: supported === undefined ? true : (supported as boolean),
+      supportedAssets: normalizedAssets,
     },
     errors: [],
   };
@@ -151,4 +371,42 @@ export function assertValidChainConfigMap(
     throw new Error(`Invalid chain configuration:\n${details}`);
   }
   return result.data;
+}
+
+/**
+ * Assert that a chain is enabled for routing/execution and that a given asset
+ * identifier is present in its supported asset registry. Returns the canonical
+ * asset entry, or throws a descriptive error when unsupported.
+ */
+export function assertSupportedAsset(
+  chain: ChainConfig,
+  rawAssetId: unknown
+): SupportedAssetConfig {
+  if (chain.supported === false) {
+    throw new Error(`Chain "${chain.name}" (chainId ${chain.chainId}) is not supported`);
+  }
+
+  const normalized = normalizeAssetId(rawAssetId);
+  if (normalized === null) {
+    throw new Error(`Malformed asset identifier: ${String(rawAssetId)}`);
+  }
+
+  const assets = chain.supportedAssets ?? [];
+  const match = assets.find((asset) => asset.assetId === normalized);
+  if (!match) {
+    throw new Error(
+      `Asset "${normalized}" is not supported on chain "${chain.name}" (chainId ${chain.chainId})`
+    );
+  }
+  return match;
+}
+
+/** Returns true when the chain is enabled and the asset is registered on it. */
+export function isSupportedAsset(chain: ChainConfig, rawAssetId: unknown): boolean {
+  try {
+    assertSupportedAsset(chain, rawAssetId);
+    return true;
+  } catch {
+    return false;
+  }
 }

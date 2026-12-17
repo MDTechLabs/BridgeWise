@@ -14,6 +14,15 @@ export interface FeeBreakdownProps {
   /** Token symbol, e.g. "USDC" */
   token: string;
   /**
+   * Optional: principal amount being bridged (in token units).
+   * Displayed separately from fees so estimates are explainable.
+   */
+  principal?: number;
+  /**
+   * Optional: minimum amount received after slippage (in token units).
+   */
+  minimumReceived?: number;
+  /**
    * Optional: display fees as USD equivalents alongside token amounts.
    * Pass the USD price of 1 token unit to enable this.
    */
@@ -22,6 +31,11 @@ export interface FeeBreakdownProps {
    * Optional slippage tolerance percentage shown as an informational row.
    */
   slippagePercent?: number;
+  /**
+   * Optional: timestamp (ms since epoch) when the quote expires.
+   * When provided, remaining validity is shown and expired quotes are flagged.
+   */
+  quoteExpiresAt?: number;
   /** Loading state — shows skeleton rows */
   isLoading?: boolean;
   /** Additional className for the outer wrapper */
@@ -38,6 +52,66 @@ function formatToken(amount: number, token: string): string {
 
 function formatUsd(amount: number): string {
   return amount.toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+}
+
+/**
+ * Canonical native-token identifiers used by the supported asset registry.
+ * Native assets are normalized to a single canonical label so that native and
+ * wrapped-native representations are never confused in the UI.
+ */
+const NATIVE_TOKEN_ALIASES: Record<string, string> = {
+  ETH: 'ETH',
+  NATIVE_ETH: 'ETH',
+  WETH: 'WETH',
+  WETH9: 'WETH',
+  MATIC: 'MATIC',
+  POL: 'POL',
+  WMATIC: 'WMATIC',
+  WPOL: 'WPOL',
+  BNB: 'BNB',
+  WBNB: 'WBNB',
+  AVAX: 'AVAX',
+  WAVAX: 'WAVAX',
+  SOL: 'SOL',
+  WSOL: 'WSOL',
+};
+
+/**
+ * Normalize a token symbol to its canonical registry identifier.
+ * Unknown symbols are returned trimmed and upper-cased so display stays stable.
+ */
+export function normalizeTokenSymbol(token: string): string {
+  const trimmed = (token ?? '').trim();
+  if (!trimmed) return 'UNKNOWN';
+  const upper = trimmed.toUpperCase();
+  return NATIVE_TOKEN_ALIASES[upper] ?? upper;
+}
+
+/**
+ * Human-readable label distinguishing native vs wrapped-native assets.
+ */
+export function formatTokenLabel(token: string): string {
+  const canonical = normalizeTokenSymbol(token);
+  if (canonical.startsWith('W') && NATIVE_TOKEN_ALIASES[canonical.slice(1)]) {
+    return `${canonical} (wrapped ${NATIVE_TOKEN_ALIASES[canonical.slice(1)]})`;
+  }
+  return canonical;
+}
+
+function formatValidity(expiresAt: number, now: number): {
+  text: string;
+  expired: boolean;
+} {
+  const remainingMs = expiresAt - now;
+  if (remainingMs <= 0) {
+    return { text: 'Quote expired', expired: true };
+  }
+  const remainingSec = Math.ceil(remainingMs / 1000);
+  if (remainingSec < 60) {
+    return { text: `Valid for ${remainingSec}s`, expired: false };
+  }
+  const remainingMin = Math.ceil(remainingSec / 60);
+  return { text: `Valid for ${remainingMin}m`, expired: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -179,12 +253,19 @@ export function TransactionFeeBreakdown({
   bridgeFee,
   gasFee,
   token,
+  principal,
+  minimumReceived,
   tokenPriceUsd,
   slippagePercent,
+  quoteExpiresAt,
   isLoading = false,
   className,
 }: FeeBreakdownProps) {
   const totalFee = bridgeFee + gasFee;
+  const canonicalToken = normalizeTokenSymbol(token);
+  const tokenLabel = formatTokenLabel(token);
+  const validity =
+    quoteExpiresAt != null ? formatValidity(quoteExpiresAt, Date.now()) : null;
 
   return (
     <>
@@ -225,14 +306,25 @@ export function TransactionFeeBreakdown({
             <SkeletonRow />
             <SkeletonRow />
             <SkeletonRow />
+            <SkeletonRow />
           </>
         ) : (
           <>
+            {principal != null && (
+              <FeeRow
+                label="Principal"
+                sublabel={`Amount bridged (${tokenLabel})`}
+                amount={principal}
+                token={canonicalToken}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
+
             <FeeRow
               label="Bridge fee"
               sublabel="Charged by the bridge protocol"
               amount={bridgeFee}
-              token={token}
+              token={canonicalToken}
               tokenPriceUsd={tokenPriceUsd}
             />
 
@@ -240,7 +332,7 @@ export function TransactionFeeBreakdown({
               label="Estimated gas"
               sublabel="Network execution cost"
               amount={gasFee}
-              token={token}
+              token={canonicalToken}
               tokenPriceUsd={tokenPriceUsd}
             />
 
@@ -275,16 +367,57 @@ export function TransactionFeeBreakdown({
               </div>
             )}
 
+            {validity != null && (
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  padding: '0.5rem 0',
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: '0.825rem',
+                    color: 'rgba(229,231,235,0.65)',
+                  }}
+                >
+                  Quote validity
+                </span>
+                <span
+                  style={{
+                    fontSize: '0.825rem',
+                    color: validity.expired
+                      ? 'rgb(248,113,113)'
+                      : 'rgba(229,231,235,0.8)',
+                    fontVariantNumeric: 'tabular-nums',
+                  }}
+                >
+                  {validity.text}
+                </span>
+              </div>
+            )}
+
             {/* Total */}
             <FeeRow
               label="Total fees"
               amount={totalFee}
-              token={token}
+              token={canonicalToken}
               tokenPriceUsd={tokenPriceUsd}
               highlight
             />
+
+            {minimumReceived != null && (
+              <FeeRow
+                label="Minimum received"
+                sublabel="After fees and slippage"
+                amount={minimumReceived}
+                token={canonicalToken}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
           </>
         )}
+>>>> End of file
       </div>
     </>
   );

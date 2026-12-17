@@ -29,6 +29,52 @@ export interface RegistryStats {
   totalChainIds: number[];
 }
 
+/**
+ * Canonical logical asset identifier.
+ *
+ * Native tokens and their wrapped counterparts on a chain collapse to the same
+ * canonical asset (e.g. ETH and WETH on Ethereum both normalise to `ETH`), while
+ * the original symbol is preserved so routing can decide whether a wrap/unwrap
+ * step is required.
+ */
+export interface CanonicalAsset {
+  /** Canonical (logical) symbol, uppercased. */
+  symbol: string;
+  /** Chain the asset was resolved on. */
+  chainId: number;
+  /** Whether the resolved identifier refers to the native (gas) token. */
+  isNative: boolean;
+  /** Whether the resolved identifier refers to the wrapped-native contract. */
+  isWrappedNative: boolean;
+  /** Resolved on-chain address (native sentinel for native assets). */
+  address: string;
+  /** Decimals for the resolved representation. */
+  decimals: number;
+  /** True when the caller supplied a wrapped identifier for a native asset. */
+  requiresUnwrap: boolean;
+  /** True when the caller supplied a native identifier for a wrapped asset. */
+  requiresWrap: boolean;
+}
+
+/** Result of validating a hop against the supported asset registry. */
+export interface HopValidationResult {
+  valid: boolean;
+  /** Canonical asset for the hop's input, when resolvable. */
+  from?: CanonicalAsset;
+  /** Canonical asset for the hop's output, when resolvable. */
+  to?: CanonicalAsset;
+  /** Human-readable reasons the hop was rejected. */
+  errors: string[];
+}
+
+/** Canonical sentinel addresses used to represent native assets. */
+export const NATIVE_SENTINELS: readonly string[] = [
+  "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "0x0000000000000000000000000000000000000000",
+  "native",
+];
+=======
+
 // ─── Errors ───────────────────────────────────────────────────────────────────
 
 export class UnknownTokenError extends Error {
@@ -45,6 +91,13 @@ export class TokenRegistrationError extends Error {
   }
 }
 
+export class UnsupportedAssetError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsupportedAssetError";
+  }
+}
+
 // ─── Registry ─────────────────────────────────────────────────────────────────
 
 /**
@@ -56,6 +109,9 @@ export class TokenRegistrationError extends Error {
  */
 export class TokenRegistry {
   private readonly tokens: Map<string, TokenMetadata> = new Map();
+  /** canonical symbol -> wrapped-native symbol, per chain. */
+  private readonly wrappedNative: Map<number, Map<string, string>> = new Map();
+=======
 
   // ─── Registration ──────────────────────────────────────────────────────
 
@@ -101,7 +157,53 @@ export class TokenRegistry {
    * Returns `true` if the token existed, `false` otherwise.
    */
   deregister(symbol: string): boolean {
-    return this.tokens.delete(symbol.toUpperCase());
+    const key = symbol.toUpperCase();
+    const removed = this.tokens.delete(key);
+    if (removed) {
+      for (const map of this.wrappedNative.values()) {
+        for (const [canonical, wrapped] of map) {
+          if (canonical === key || wrapped === key) map.delete(canonical);
+        }
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Declare that `wrappedSymbol` is the wrapped-native representation of the
+   * native asset `nativeSymbol` on `chainId`. Both tokens must already be
+   * registered with an address on that chain.
+   *
+   * @throws `UnknownTokenError` when either token or chain entry is missing.
+   */
+  registerWrappedNative(
+    chainId: number,
+    nativeSymbol: string,
+    wrappedSymbol: string,
+  ): void {
+    const native = this.getOrThrow(nativeSymbol);
+    const wrapped = this.getOrThrow(wrappedSymbol);
+    if (!native.addresses[chainId]) {
+      throw new UnknownTokenError(
+        `Token "${nativeSymbol}" has no address registered for chain ${chainId}`,
+      );
+    }
+    if (!wrapped.addresses[chainId]) {
+      throw new UnknownTokenError(
+        `Token "${wrappedSymbol}" has no address registered for chain ${chainId}`,
+      );
+    }
+    let map = this.wrappedNative.get(chainId);
+    if (!map) {
+      map = new Map();
+      this.wrappedNative.set(chainId, map);
+    }
+    map.set(native.symbol, wrapped.symbol);
+  }
+
+  /** Wrapped-native symbol for a native asset on a chain, if declared. */
+  getWrappedNativeSymbol(chainId: number, nativeSymbol: string): string | undefined {
+    return this.wrappedNative.get(chainId)?.get(nativeSymbol.toUpperCase());
   }
 
   // ─── Lookup ────────────────────────────────────────────────────────────
@@ -147,6 +249,169 @@ export class TokenRegistry {
 
   has(symbol: string): boolean {
     return this.tokens.has(symbol.toUpperCase());
+  }
+
+  /** True when the token has a usable address (or native sentinel) on `chainId`. */
+  isSupportedOnChain(symbol: string, chainId: number): boolean {
+    const token = this.get(symbol);
+    if (!token) return false;
+    if (token.addresses[chainId]) return true;
+    return token.tags?.includes("native") === true;
+  }
+
+  /**
+   * Normalise a native-token or wrapped-native identifier into a canonical
+   * logical asset for `chainId`.
+   *
+   * Accepts a symbol, a contract address, or a native sentinel address. Native
+   * and wrapped-native identifiers collapse to the same canonical symbol while
+   * recording whether a wrap/unwrap step is required.
+   *
+   * @throws `UnsupportedAssetError` when the identifier cannot be resolved on
+   *   the given chain.
+   */
+  normalizeAsset(chainId: number, identifier: string): CanonicalAsset {
+    if (!Number.isInteger(chainId) || chainId <= 0) {
+      throw new UnsupportedAssetError(`Invalid chain ID: ${chainId}`);
+    }
+    const trimmed = identifier?.trim();
+    if (!trimmed) {
+      throw new UnsupportedAssetError("Asset identifier must be a non-empty string");
+    }
+
+    const lower = trimmed.toLowerCase();
+    const isSentinel = NATIVE_SENTINELS.includes(lower);
+
+    let token: TokenMetadata | undefined;
+    if (isSentinel) {
+      token = this.findNativeToken(chainId);
+    } else if (/^0x[0-9a-f]{40}$/.test(lower)) {
+      token = this.getByAddress(chainId, trimmed);
+    } else {
+      token = this.get(trimmed);
+    }
+
+    if (!token) {
+      throw new UnsupportedAssetError(
+        `Asset "${identifier}" is not supported on chain ${chainId}`,
+      );
+    }
+
+    const address = token.addresses[chainId];
+    const isNativeToken = token.tags?.includes("native") === true;
+    if (!address && !isNativeToken) {
+      throw new UnsupportedAssetError(
+        `Token "${token.symbol}" has no address registered for chain ${chainId}`,
+      );
+    }
+
+    const resolvedAddress = address ?? NATIVE_SENTINELS[0];
+    const wrappedMap = this.wrappedNative.get(chainId);
+
+    // Wrapped-native identifier -> canonical native asset.
+    for (const [canonical, wrapped] of wrappedMap ?? []) {
+      if (wrapped === token.symbol) {
+        const nativeToken = this.getOrThrow(canonical);
+        return {
+          symbol: canonical,
+          chainId,
+          isNative: true,
+          isWrappedNative: false,
+          address: nativeToken.addresses[chainId] ?? NATIVE_SENTINELS[0],
+          decimals: nativeToken.decimals,
+          requiresUnwrap: true,
+          requiresWrap: false,
+        };
+      }
+    }
+
+    // Native identifier -> canonical native asset (wrap required if caller
+    // explicitly asked for the wrapped contract, handled above).
+    if (isNativeToken || isSentinel) {
+      return {
+        symbol: token.symbol,
+        chainId,
+        isNative: true,
+        isWrappedNative: false,
+        address: resolvedAddress,
+        decimals: token.decimals,
+        requiresUnwrap: false,
+        requiresWrap: false,
+      };
+    }
+
+    return {
+      symbol: token.symbol,
+      chainId,
+      isNative: false,
+      isWrappedNative: false,
+      address: resolvedAddress,
+      decimals: token.decimals,
+      requiresUnwrap: false,
+      requiresWrap: false,
+    };
+  }
+
+  /**
+   * Validate a single route hop against the supported asset registry.
+   * Both endpoints must resolve on their respective chains and the canonical
+   * assets must be supported for bridging.
+   */
+  validateHop(
+    fromChainId: number,
+    fromAsset: string,
+    toChainId: number,
+    toAsset: string,
+  ): HopValidationResult {
+    const errors: string[] = [];
+    let from: CanonicalAsset | undefined;
+    let to: CanonicalAsset | undefined;
+
+    try {
+      from = this.normalizeAsset(fromChainId, fromAsset);
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+    try {
+      to = this.normalizeAsset(toChainId, toAsset);
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+
+    if (from && to && from.symbol !== to.symbol) {
+      errors.push(
+        `Hop asset mismatch: "${from.symbol}" on chain ${fromChainId} cannot ` +
+        `bridge to "${to.symbol}" on chain ${toChainId}`,
+      );
+    }
+
+    return { valid: errors.length === 0, from, to, errors };
+  }
+
+  /**
+   * Throw `UnsupportedAssetError` unless the hop is valid.
+   * Intended for execution preflight.
+   */
+  assertHopSupported(
+    fromChainId: number,
+    fromAsset: string,
+    toChainId: number,
+    toAsset: string,
+  ): HopValidationResult {
+    const result = this.validateHop(fromChainId, fromAsset, toChainId, toAsset);
+    if (!result.valid) {
+      throw new UnsupportedAssetError(result.errors.join("; "));
+    }
+    return result;
+  }
+
+  private findNativeToken(chainId: number): TokenMetadata | undefined {
+    for (const token of this.tokens.values()) {
+      if (token.tags?.includes("native") && (token.addresses[chainId] || true)) {
+        return token;
+      }
+    }
+    return undefined;
   }
 
   // ─── Filtering ─────────────────────────────────────────────────────────
@@ -319,6 +584,15 @@ defaultTokenRegistry.registerBatch([
     },
   },
   {
+    symbol: "WETH",
+    name: "Wrapped Ether",
+    decimals: 18,
+    tags: ["wrapped-native", "erc20"],
+    addresses: {
+      1: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", // Ethereum
+    },
+  },
+  {
     symbol: "XLM",
     name: "Stellar Lumens",
     decimals: 7,
@@ -326,3 +600,5 @@ defaultTokenRegistry.registerBatch([
     addresses: {},
   },
 ]);
+
+defaultTokenRegistry.registerWrappedNative(1, "ETH", "WETH");
