@@ -36,6 +36,9 @@ jobs:
       - name: Verify token adapter risk and reconciliation specification
         run: pnpm exec jest --runInBand --runTestsByPath scripts/token-adapter-risk.spec.ts
 
+      - name: Verify exact received-amount accounting specification
+        run: pnpm exec jest --runInBand --runTestsByPath src/accounting/exact-received-amount/exact-received-amount-ledger.spec.ts --moduleFileExtensions ts json js
+
       - name: Verify token adapter risk on Hardhat integration suite
         run: pnpm exec hardhat --config scripts/hardhat.token-adapter.config.ts test test/tokens/TokenAdapterRisk.integration.test.ts
 
