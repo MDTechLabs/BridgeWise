@@ -26,16 +26,23 @@ describe("ReserveBackedWrappedToken", () => {
     return { token, admin, vault, user };
   }
 
-  it("never mints above the recorded reserve", async () => {
+  const txHash = "0x" + "ab".repeat(32);
+
+  it("mints only what a finalized deposit locked", async () => {
     const { token, vault, user } = await deploy();
-    await token.addReserve(100n);
-    await token.connect(vault).mint(user.address, 100n);
-    await expect(token.connect(vault).mint(user.address, 1n))
-      .to.be.revertedWithCustomError(token, "ReserveExceeded")
-      .withArgs(101n, 100n);
+    await expect(token.recordFinalizedDeposit(txHash, 0n, 100n, 1_000n, 1_063n))
+      .to.be.revertedWithCustomError(token, "DepositNotFinalized");
+
+    await token.recordFinalizedDeposit(txHash, 0n, 100n, 1_000n, 1_064n);
+    await expect(token.connect(vault).mint(user.address, 100n))
+      .to.be.revertedWithCustomError(token, "DirectMintDisabled");
+
+    const id = await token.depositIdOf(txHash, 0n);
+    await token.connect(vault).mintForDeposit(id, user.address);
+    expect(await token.balanceOf(user.address)).to.equal(100n);
 
     await token.connect(user).approve(vault.address, 40n);
     await token.connect(vault).burnFrom(user.address, 40n);
-    expect(await token.reconcile()).to.deep.equal([60n, 60n, true]);
+    expect(await token.reconcile()).to.deep.equal([60n, 0n, 60n, true]);
   });
 });
