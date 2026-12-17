@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+
 /// @title IWETH Minimal interface for wrapped native token.
 interface IWETH {
     function deposit() external payable;
@@ -26,11 +28,11 @@ interface IAssetRegistry {
 }
 
 /// @title NativeBridgeRouter
-/// @notice Accepts native gas tokens ($ETH, $XLM), auto-wraps them to
+/// @notice Accepts native gas tokens (ETH, XLM), auto-wraps them to
 ///         ERC-20/WETH, and dispatches cross-chain lock events in a single
 ///         transaction — removing the need for users to manually deposit
 ///         into wrapped token contracts before bridging.
-contract NativeBridgeRouter {
+contract NativeBridgeRouter is ReentrancyGuard {
     event NativeBridged(
         uint32 indexed destinationChainId,
         address indexed sender,
@@ -43,6 +45,7 @@ contract NativeBridgeRouter {
     IAssetRegistry public immutable registry;
     uint32 public immutable localChainId;
 
+    error ZeroValue();
     error InsufficientBalance();
     error RefundFailed();
     error UnsupportedChain(uint32 chainId);
@@ -50,11 +53,16 @@ contract NativeBridgeRouter {
     error InvalidWrappedNative(address expected, address actual);
     error InvalidRecipient();
     error InvalidRegistry();
+    error InvalidChainId();
     error WrapFailed();
+    error ApprovalFailed();
 
     constructor(address _weth, address _vault, address _registry, uint32 _localChainId) {
         if (_weth == address(0) || _vault == address(0) || _registry == address(0)) {
             revert InvalidRegistry();
+        }
+        if (_localChainId == 0) {
+            revert InvalidChainId();
         }
         weth = IWETH(_weth);
         vault = IBridgeVault(_vault);
@@ -71,9 +79,9 @@ contract NativeBridgeRouter {
     function depositNative(
         uint32 destinationChainId,
         bytes32 recipient
-    ) external payable {
+    ) external payable nonReentrant {
         uint256 value = msg.value;
-        require(value > 0, "NativeBridgeRouter: zero value");
+        if (value == 0) revert ZeroValue();
         if (recipient == bytes32(0)) revert InvalidRecipient();
 
         // Validate the hop against the supported chain/asset registry.
@@ -100,12 +108,16 @@ contract NativeBridgeRouter {
             revert UnsupportedAsset(destWrapped);
         }
 
-        // Wrap native → WETH
+        // Wrap native -> WETH and verify balance increased by msg.value.
+        uint256 balanceBefore = weth.balanceOf(address(this));
         weth.deposit{value: value}();
-
-        // Approve the vault to pull WETH
-        if (!weth.approve(address(vault), value)) {
+        if (weth.balanceOf(address(this)) < balanceBefore + value) {
             revert WrapFailed();
+        }
+
+        // Approve the vault to pull WETH.
+        if (!weth.approve(address(vault), value)) {
+            revert ApprovalFailed();
         }
 
         // Lock in the bridge vault using the normalized wrapped-native asset.
