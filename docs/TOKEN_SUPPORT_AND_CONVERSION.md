@@ -37,3 +37,7 @@ A registered pair's decimals can no longer be changed, because recorded amounts 
 ```bash
 pnpm exec hardhat --config scripts/hardhat.token-adapter.config.ts test test/tokens/TokenDecimalNormalizer.test.ts
 ```
+
+## Overflow bounds
+
+Every converted amount must fit in `uint128`. This applies to scale-up, scale-down and routes where both sides use the same decimals; anything larger reverts with `ScaleOverflow`. Decimals above 38 revert with `InvalidDecimals`.

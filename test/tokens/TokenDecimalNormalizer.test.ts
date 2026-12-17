@@ -343,6 +343,46 @@ describe("TokenDecimalNormalizer", () => {
   });
 
   // -------------------------------------------------------------------------
+  // Overflow bounds
+  // -------------------------------------------------------------------------
+  describe("uint128 bound", () => {
+    const max = 2n ** 128n - 1n;
+
+    it("accepts the largest scale-down result and rejects the next one", async () => {
+      const { normalizer } = await deploy();
+
+      expect(await normalizer.normalize(max * 10n, 7, 6)).to.equal(max);
+      await expect(normalizer.normalize((max + 1n) * 10n, 7, 6)).to.be.revertedWithCustomError(
+        normalizer,
+        "ScaleOverflow"
+      );
+      await expect(normalizer.normalizeDown(ethers.MaxUint256, 7, 6)).to.be.revertedWithCustomError(
+        normalizer,
+        "ScaleOverflow"
+      );
+    });
+
+    it("bounds routes whose decimals match", async () => {
+      const { normalizer } = await deploy();
+      await normalizer.registerDecimalConfig(ETH_CHAIN_ID, USDC_ID, 6);
+      await normalizer.registerDecimalConfig(POLYGON_CHAIN_ID, USDC_ID, 6);
+
+      await expect(
+        normalizer.normalizeForRoute(max + 1n, ETH_CHAIN_ID, USDC_ID, POLYGON_CHAIN_ID, USDC_ID)
+      ).to.be.revertedWithCustomError(normalizer, "ScaleOverflow");
+    });
+
+    it("rejects out-of-range decimals instead of panicking", async () => {
+      const { normalizer } = await deploy();
+
+      await expect(normalizer.isExactlyRepresentable(1n, 200, 0)).to.be.revertedWithCustomError(
+        normalizer,
+        "InvalidDecimals"
+      );
+    });
+  });
+
+  // -------------------------------------------------------------------------
   // transferOwnership
   // -------------------------------------------------------------------------
   describe("transferOwnership", () => {

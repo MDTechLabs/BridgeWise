@@ -347,7 +347,7 @@ contract TokenDecimalNormalizer {
             if (residual != 0) {
                 revert PrecisionLoss(residual, srcDecimals, dstDecimals);
             }
-            normalized = amount / factor;
+            normalized = _capped(amount / factor, amount, srcDecimals, dstDecimals);
         }
     }
 
@@ -375,7 +375,7 @@ contract TokenDecimalNormalizer {
         } else {
             uint256 factor = 10 ** uint256(srcDecimals - dstDecimals);
             truncated = amount % factor;
-            normalized = amount / factor;
+            normalized = _capped(amount / factor, amount, srcDecimals, dstDecimals);
         }
     }
 
@@ -388,6 +388,8 @@ contract TokenDecimalNormalizer {
         uint8 srcDecimals,
         uint8 dstDecimals
     ) external pure returns (bool valid) {
+        if (srcDecimals > 38) revert InvalidDecimals(srcDecimals);
+        if (dstDecimals > 38) revert InvalidDecimals(dstDecimals);
         if (srcDecimals <= dstDecimals) return true;
         uint256 factor = 10 ** uint256(srcDecimals - dstDecimals);
         return (amount % factor) == 0;
@@ -417,13 +419,26 @@ contract TokenDecimalNormalizer {
             revert NonCanonicalNativeAsset(dstChainId, dstTokenId);
         }
 
-        if (srcCfg.decimals == dstCfg.decimals) return amount;
+        if (srcCfg.decimals == dstCfg.decimals) {
+            return _capped(amount, amount, srcCfg.decimals, dstCfg.decimals);
+        }
         return normalize(amount, srcCfg.decimals, dstCfg.decimals);
     }
 
     // -----------------------------------------------------------------------
     // Internal
     // -----------------------------------------------------------------------
+
+    /// @dev Every converted amount fits uint128, whichever way it was scaled.
+    function _capped(
+        uint256 normalized,
+        uint256 amount,
+        uint8 srcDecimals,
+        uint8 dstDecimals
+    ) internal pure returns (uint256) {
+        if (normalized > type(uint128).max) revert ScaleOverflow(amount, srcDecimals, dstDecimals);
+        return normalized;
+    }
 
     function _configKey(uint32 chainId, bytes32 tokenId) internal pure returns (bytes32) {
         return keccak256(abi.encodePacked(chainId, tokenId));
