@@ -19,7 +19,7 @@
  * chain the same way.
  */
 
-import { EventEmitter } from 'events';
+import { EventEmitter } from 'node:events';
 
 /** A state root assertion submitted to a destination optimistic bridge contract. */
 export interface StateRootAssertion {
@@ -87,6 +87,25 @@ interface TrackedAssertion {
   alerted: boolean;
 }
 
+const DEFAULT_ALERT_REMAINING_FRACTION = 0.2;
+const DEFAULT_AVERAGE_BLOCK_TIME_SECONDS = 12;
+
+function normalizeStateRoot(root: string): string {
+  return root.trim().toLowerCase();
+}
+
+function validateOptions(options: ChallengeMonitorOptions): void {
+  const fraction = options.alertRemainingFraction ?? DEFAULT_ALERT_REMAINING_FRACTION;
+  if (!Number.isFinite(fraction) || fraction <= 0 || fraction > 1) {
+    throw new RangeError('alertRemainingFraction must be a finite number in (0, 1]');
+  }
+
+  const blockTime = options.averageBlockTimeSeconds ?? DEFAULT_AVERAGE_BLOCK_TIME_SECONDS;
+  if (!Number.isFinite(blockTime) || blockTime <= 0) {
+    throw new RangeError('averageBlockTimeSeconds must be a positive finite number');
+  }
+}
+
 /**
  * Declaration merging: gives `.on()` / `.once()` / `.emit()` typed payloads
  * instead of the default EventEmitter signature.
@@ -100,7 +119,11 @@ export declare interface ChallengeMonitor {
   on(event: 'alert', listener: (alert: ChallengeAlert) => void): this;
   on(event: 'expired', listener: (event: ChallengeExpiredEvent) => void): this;
   emit(event: 'validated', assertion: StateRootAssertion): boolean;
-  emit(event: 'invalidAssertionDetected', assertion: StateRootAssertion, canonicalStateRoot: string): boolean;
+  emit(
+    event: 'invalidAssertionDetected',
+    assertion: StateRootAssertion,
+    canonicalStateRoot: string,
+  ): boolean;
   emit(event: 'alert', alert: ChallengeAlert): boolean;
   emit(event: 'expired', payload: ChallengeExpiredEvent): boolean;
 }
@@ -113,18 +136,27 @@ export class ChallengeMonitor extends EventEmitter {
 
   /** Invalid assertions currently being watched, keyed by assertionId. */
   private readonly tracked = new Map<string, TrackedAssertion>();
+  /** In-flight `trackAssertion` promises keyed by assertionId to coalesce concurrent calls. */
+  private readonly inflight = new Map<string, Promise<void>>();
 
   constructor(options: ChallengeMonitorOptions) {
     super();
+    validateOptions(options);
     this.resolveCanonicalStateRoot = options.resolveCanonicalStateRoot;
-    this.alertRemainingFraction = options.alertRemainingFraction ?? 0.2;
-    this.averageBlockTimeSeconds = options.averageBlockTimeSeconds ?? 12;
+    this.alertRemainingFraction = options.alertRemainingFraction ?? DEFAULT_ALERT_REMAINING_FRACTION;
+    this.averageBlockTimeSeconds =
+      options.averageBlockTimeSeconds ?? DEFAULT_AVERAGE_BLOCK_TIME_SECONDS;
     this.now = options.now ?? (() => Math.floor(Date.now() / 1000));
   }
 
   /** Number of invalid assertions currently being watched for their dispute window closing. */
   get pendingCount(): number {
     return this.tracked.size;
+  }
+
+  /** Whether a specific assertion is currently being tracked as invalid. */
+  isTracking(assertionId: string): boolean {
+    return this.tracked.has(assertionId);
   }
 
   /**
@@ -134,31 +166,64 @@ export class ChallengeMonitor extends EventEmitter {
    * alert (e.g. if this assertion was only just discovered late).
    */
   async trackAssertion(assertion: StateRootAssertion): Promise<void> {
+    if (assertion.challengeWindowSeconds <= 0) {
+      throw new RangeError(
+        `challengeWindowSeconds must be positive for assertion ${assertion.assertionId}`,
+      );
+    }
+
+    const existingPromise = this.inflight.get(assertion.assertionId);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const task = this.validateAndTrack(assertion).finally(() => {
+      if (this.inflight.get(assertion.assertionId) === task) {
+        this.inflight.delete(assertion.assertionId);
+      }
+    });
+
+    this.inflight.set(assertion.assertionId, task);
+    return task;
+  }
+
+  private async validateAndTrack(assertion: StateRootAssertion): Promise<void> {
     const canonicalStateRoot = await this.resolveCanonicalStateRoot(assertion);
 
-    if (canonicalStateRoot === assertion.claimedStateRoot) {
+    if (normalizeStateRoot(canonicalStateRoot) === normalizeStateRoot(assertion.claimedStateRoot)) {
+      this.tracked.delete(assertion.assertionId);
       this.emit('validated', assertion);
       return;
     }
 
-    this.emit('invalidAssertionDetected', assertion, canonicalStateRoot);
-
+    const existing = this.tracked.get(assertion.assertionId);
     const windowExpiresAtTimestamp =
       assertion.submittedAtTimestamp + assertion.challengeWindowSeconds;
+
+    const sameRootAndExpiry =
+      existing !== undefined &&
+      normalizeStateRoot(existing.canonicalStateRoot) === normalizeStateRoot(canonicalStateRoot) &&
+      existing.windowExpiresAtTimestamp === windowExpiresAtTimestamp;
 
     this.tracked.set(assertion.assertionId, {
       assertion,
       canonicalStateRoot,
       windowExpiresAtTimestamp,
-      alerted: false,
+      alerted: sameRootAndExpiry ? existing.alerted : false,
     });
 
+    this.emit('invalidAssertionDetected', assertion, canonicalStateRoot);
     this.evaluateAssertion(assertion.assertionId);
   }
 
   /** Stop watching an assertion (e.g. once a fraud proof has been submitted for it). */
   untrackAssertion(assertionId: string): void {
     this.tracked.delete(assertionId);
+  }
+
+  /** Clear all currently tracked assertions. */
+  clear(): void {
+    this.tracked.clear();
   }
 
   /**
@@ -168,7 +233,7 @@ export class ChallengeMonitor extends EventEmitter {
    * closed. Call this on a schedule (e.g. every block or every few seconds).
    */
   checkPendingAssertions(): void {
-    for (const assertionId of [...this.tracked.keys()]) {
+    for (const assertionId of this.tracked.keys()) {
       this.evaluateAssertion(assertionId);
     }
   }
@@ -182,14 +247,7 @@ export class ChallengeMonitor extends EventEmitter {
 
     if (remainingSeconds <= 0) {
       this.tracked.delete(assertionId);
-      this.emit('expired', {
-        assertionId,
-        chainId: entry.assertion.chainId,
-        claimedStateRoot: entry.assertion.claimedStateRoot,
-        canonicalStateRoot: entry.canonicalStateRoot,
-        windowExpiresAtTimestamp: entry.windowExpiresAtTimestamp,
-        detectedAt: nowSeconds,
-      });
+      this.emit('expired', this.buildExpiredEvent(entry, nowSeconds));
       return;
     }
 
@@ -197,18 +255,38 @@ export class ChallengeMonitor extends EventEmitter {
 
     if (!entry.alerted && remainingFraction <= this.alertRemainingFraction) {
       entry.alerted = true;
-      this.emit('alert', {
-        assertionId,
-        chainId: entry.assertion.chainId,
-        proposer: entry.assertion.proposer,
-        claimedStateRoot: entry.assertion.claimedStateRoot,
-        canonicalStateRoot: entry.canonicalStateRoot,
-        remainingSeconds,
-        remainingBlocks: Math.ceil(remainingSeconds / this.averageBlockTimeSeconds),
-        remainingFraction,
-        windowExpiresAtTimestamp: entry.windowExpiresAtTimestamp,
-        detectedAt: nowSeconds,
-      });
+      this.emit('alert', this.buildAlert(entry, remainingSeconds, remainingFraction, nowSeconds));
     }
+  }
+
+  private buildAlert(
+    entry: TrackedAssertion,
+    remainingSeconds: number,
+    remainingFraction: number,
+    detectedAt: number,
+  ): ChallengeAlert {
+    return {
+      assertionId: entry.assertion.assertionId,
+      chainId: entry.assertion.chainId,
+      proposer: entry.assertion.proposer,
+      claimedStateRoot: entry.assertion.claimedStateRoot,
+      canonicalStateRoot: entry.canonicalStateRoot,
+      remainingSeconds,
+      remainingBlocks: Math.ceil(remainingSeconds / this.averageBlockTimeSeconds),
+      remainingFraction,
+      windowExpiresAtTimestamp: entry.windowExpiresAtTimestamp,
+      detectedAt,
+    };
+  }
+
+  private buildExpiredEvent(entry: TrackedAssertion, detectedAt: number): ChallengeExpiredEvent {
+    return {
+      assertionId: entry.assertion.assertionId,
+      chainId: entry.assertion.chainId,
+      claimedStateRoot: entry.assertion.claimedStateRoot,
+      canonicalStateRoot: entry.canonicalStateRoot,
+      windowExpiresAtTimestamp: entry.windowExpiresAtTimestamp,
+      detectedAt,
+    };
   }
 }
