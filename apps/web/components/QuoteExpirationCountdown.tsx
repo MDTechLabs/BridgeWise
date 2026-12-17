@@ -5,6 +5,8 @@ export interface QuoteExpirationCountdownProps {
   issuedAt?: string | number | Date | null; // optional validity window start
   onExpire?: () => void;
   onRefresh?: () => void;
+  onValidityChange?: (valid: boolean) => void;
+  maxValiditySeconds?: number;
   className?: string;
 }
 
@@ -52,6 +54,8 @@ export function QuoteExpirationCountdown({
   issuedAt,
   onExpire,
   onRefresh,
+  onValidityChange,
+  maxValiditySeconds = 600,
   className = "",
 }: QuoteExpirationCountdownProps) {
   const expiryMs = parseTimestamp(expiresAt);
@@ -67,7 +71,16 @@ export function QuoteExpirationCountdown({
   }, [expiryMs]);
 
   const [secondsLeft, setSecondsLeft] = useState(getSecondsLeft);
-  const status: Status = expiryMs === null ? "invalid" : getStatus(secondsLeft);
+  const invalid =
+    expiryMs === null ||
+    (issuedAt != null && (issuedMs === null || windowMs === null)) ||
+    (windowMs ?? expiryMs - Date.now()) > maxValiditySeconds * 1000;
+  const status: Status = invalid ? "invalid" : getStatus(secondsLeft);
+  const isExecutable = status !== "invalid" && status !== "expired";
+
+  useEffect(() => {
+    onValidityChange?.(isExecutable);
+  }, [isExecutable, onValidityChange]);
 
   useEffect(() => {
     setSecondsLeft(getSecondsLeft());

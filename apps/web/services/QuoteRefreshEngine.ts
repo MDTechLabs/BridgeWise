@@ -1,6 +1,11 @@
 import { NormalizedQuote, QuoteRefreshConfig, RefreshState, RefreshTrigger } from '../types/quote.types';
 import { EventEmitter } from 'events';
 
+export interface SupportedAssetRegistry {
+  isSupported(chainId: string | number, asset: string): boolean;
+  normalize(chainId: string | number, asset: string): string;
+}
+
 export interface QuoteRefreshTelemetry {
   triggerType: RefreshTrigger['type'] | 'cache-read';
   attempt: number;
@@ -31,7 +36,8 @@ export class QuoteRefreshEngine extends EventEmitter {
 
   constructor(
     private fetchQuotesFn: (params: any, options?: { signal: AbortSignal }) => Promise<NormalizedQuote[]>,
-    config: QuoteRefreshConfig = {}
+    config: QuoteRefreshConfig = {},
+    private readonly options: { registry?: SupportedAssetRegistry; refreshTimeoutMs?: number } = {}
   ) {
     super();
     
@@ -120,6 +126,8 @@ export class QuoteRefreshEngine extends EventEmitter {
 
     this.abortController = new AbortController();
     const startedAt = Date.now();
+    const configuredBudget = this.options.refreshTimeoutMs ?? 15_000;
+    const deadline = startedAt + (Number.isFinite(configuredBudget) ? Math.max(1, Math.min(configuredBudget, 60_000)) : 15_000);
     const decisionInputs = this.buildTelemetryInputs(trigger);
 
     try {
@@ -133,7 +141,7 @@ export class QuoteRefreshEngine extends EventEmitter {
       this.emit('refresh-start');
 
       // Fetch quotes with retry logic
-      const quotes = await this.fetchWithRetry(trigger);
+      const quotes = await this.fetchWithRetry(trigger, deadline);
 
       this.setState({
         ...this.state,
@@ -210,7 +218,7 @@ export class QuoteRefreshEngine extends EventEmitter {
         expiredCount++;
         continue;
       }
-      if (!this.matchesCurrentParams(quote)) {
+      if (!this.matchesCurrentParams(quote) || !this.isQuoteSupported(quote)) {
         rejectedCount++;
         continue;
       }
@@ -236,7 +244,7 @@ export class QuoteRefreshEngine extends EventEmitter {
    * Determine whether a quote is still within its validity window.
    */
   private isQuoteFresh(quote: NormalizedQuote, now: number = Date.now()): boolean {
-    const expiresAt = (quote as any).expiresAt;
+    const expiresAt = quote.validity?.expiresAt ?? quote.validityWindow?.validUntil ?? quote.expiresAt;
     if (expiresAt !== undefined && expiresAt !== null) {
       const expiryMs = typeof expiresAt === 'number' ? expiresAt : Date.parse(String(expiresAt));
       if (!Number.isFinite(expiryMs) || expiryMs <= now) {
@@ -245,9 +253,11 @@ export class QuoteRefreshEngine extends EventEmitter {
     }
 
     // Fall back to the configured TTL relative to the last refresh.
-    if (this.state.quotes.includes(quote) && this.state.lastRefreshed) {
-      const age = now - this.state.lastRefreshed.getTime();
-      if (age > this.config.quoteTtlMs) {
+    const issuedAt = quote.validity?.issuedAt ?? quote.validityWindow?.issuedAt ?? quote.issuedAt ?? quote.timestamp;
+    const freshnessStart = issuedAt ?? (this.state.quotes.includes(quote) ? this.state.lastRefreshed?.getTime() : undefined);
+    if (freshnessStart !== undefined) {
+      const age = now - freshnessStart;
+      if (!Number.isFinite(age) || age < 0 || age > this.config.quoteTtlMs) {
         return false;
       }
     }
@@ -311,17 +321,18 @@ export class QuoteRefreshEngine extends EventEmitter {
   /**
    * Fetch with retry logic
    */
-  private async fetchWithRetry(trigger: RefreshTrigger): Promise<NormalizedQuote[]> {
+  private async fetchWithRetry(trigger: RefreshTrigger, deadline: number): Promise<NormalizedQuote[]> {
     let lastError: Error | null = null;
     
     for (let attempt = 1; attempt <= this.config.maxRetries; attempt++) {
+      if (this.abortController?.signal.aborted || Date.now() >= deadline) break;
       try {
         // Update parameters if this is a parameter change trigger
         const params = trigger.type === 'parameter-change' 
           ? { ...this.lastParams, ...trigger.params }
           : this.lastParams;
 
-        const quotes = await this.fetchWithTimeout(params);
+        const quotes = await this.fetchWithTimeout(params, deadline - Date.now());
 
         // Validate and sanitize quotes; reject unsafe/malformed responses
         const sanitized = this.validateQuotes(quotes);
@@ -332,7 +343,12 @@ export class QuoteRefreshEngine extends EventEmitter {
           throw new Error('No valid, unexpired quotes returned by providers');
         }
 
-        return freshQuotes;
+        const registry = this.options.registry;
+        return registry ? freshQuotes.map(quote => ({
+          ...quote,
+          sourceToken: registry.normalize(quote.sourceChain, quote.sourceToken),
+          destinationToken: registry.normalize(quote.destinationChain, quote.destinationToken),
+        })) : freshQuotes;
 
       } catch (error) {
         lastError = error as Error;
@@ -348,6 +364,7 @@ export class QuoteRefreshEngine extends EventEmitter {
         if (attempt < this.config.maxRetries) {
           // Exponential backoff
           const delay = this.config.retryDelayMs * Math.pow(2, attempt - 1);
+          if (delay >= deadline - Date.now()) break;
           await new Promise(resolve => setTimeout(resolve, delay));
           
           this.setState({
@@ -367,8 +384,8 @@ export class QuoteRefreshEngine extends EventEmitter {
    * Bound provider fetch time with an explicit timeout so a hung provider
    * cannot stall refresh indefinitely.
    */
-  private async fetchWithTimeout(params: Record<string, any>): Promise<NormalizedQuote[]> {
-    const timeoutMs = this.config.fetchTimeoutMs;
+  private async fetchWithTimeout(params: Record<string, any>, remainingMs: number): Promise<NormalizedQuote[]> {
+    const timeoutMs = Math.min(this.config.fetchTimeoutMs || remainingMs, remainingMs);
     const timeoutController = new AbortController();
     const externalSignal = this.abortController?.signal;
 
@@ -411,12 +428,28 @@ export class QuoteRefreshEngine extends EventEmitter {
    */
   private filterFreshQuotes(quotes: NormalizedQuote[]): NormalizedQuote[] {
     const now = Date.now();
-    return quotes.filter(quote => this.isQuoteFresh(quote, now));
+    return quotes.filter(quote => this.isQuoteFresh(quote, now) && this.isQuoteSupported(quote));
   }
 
   /**
    * Check if parameters changed significantly
    */
+  private isQuoteSupported(quote: NormalizedQuote): boolean {
+    const registry = this.options.registry;
+    if (!registry) return true;
+    if (!registry.isSupported(quote.sourceChain, quote.sourceToken) ||
+        !registry.isSupported(quote.destinationChain, quote.destinationToken)) {
+      return false;
+    }
+
+    const route = quote.routeIdentity;
+    return !route || (Array.isArray(route.hops) && route.hops.every(hop =>
+      typeof hop === "object" && hop?.sourceAsset && hop?.destinationAsset &&
+      registry.isSupported(hop.sourceAsset.chainId, hop.sourceAsset.address) &&
+      registry.isSupported(hop.destinationAsset.chainId, hop.destinationAsset.address)
+    ));
+  }
+
   private hasSignificantChange(newParams?: Record<string, any>): boolean {
     if (!newParams) return false;
     
@@ -487,7 +520,7 @@ export class QuoteRefreshEngine extends EventEmitter {
       }
 
       // Reject stale quotes based on validity window
-      const expiresAt = (quote as any).expiresAt;
+      const expiresAt = quote.validity?.expiresAt ?? quote.validityWindow?.validUntil ?? quote.expiresAt;
       if (expiresAt !== undefined && expiresAt !== null) {
         const expiry = typeof expiresAt === 'number' ? expiresAt : Date.parse(String(expiresAt));
         if (!Number.isFinite(expiry) || expiry <= now) {

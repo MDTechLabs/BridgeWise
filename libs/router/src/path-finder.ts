@@ -22,6 +22,214 @@ import { SUPPORTED_CHAIN_ASSETS } from "./cost-calculator";
  * Supported chain/asset registry used to validate untrusted provider edges.
  * Keys are chain identifiers; values are the set of supported asset symbols.
  */
+/**
+ * Supported chain/asset registry entry. External provider data is untrusted and
+ * must be validated against this registry before a hop can be used.
+ */
+export interface SupportedAsset {
+  chainId: string;
+  /** Canonical asset identifier (e.g. "USDC", "ETH"). */
+  symbol: string;
+  /** Native assets are the chain's gas token; wrapped-native are their ERC20/SEP-41 form. */
+  kind: "native" | "wrapped-native" | "token";
+  /** Canonical contract address for non-native assets. */
+  address?: string;
+  decimals: number;
+  /** Optional canonical identifier of the wrapped form of a native asset. */
+  wrappedSymbol?: string;
+}
+
+export interface SupportedChain {
+  chainId: string;
+  /** Native gas token symbol, e.g. "ETH", "XLM". */
+  nativeSymbol: string;
+  /** Wrapped form of the native token, e.g. "WETH". */
+  wrappedNativeSymbol?: string;
+  assets: SupportedAsset[];
+}
+
+export interface AssetRegistry {
+  chains: SupportedChain[];
+}
+
+export interface HopValidationIssue {
+  edgeId?: string;
+  sourceNode: string;
+  targetNode: string;
+  reason: string;
+}
+
+export interface PathValidationMetadata {
+  routeId: string;
+  validFrom: number;
+  validUntil: number;
+  validatedAt: number;
+  hops: Array<{
+    edgeId: string;
+    sourceNode: string;
+    targetNode: string;
+    sourceChainId: string;
+    targetChainId: string;
+    sourceAsset: string;
+    targetAsset: string;
+    provider: string;
+    validUntil: number;
+  }>;
+}
+
+const NATIVE_ALIASES = new Set(["native", "gas", "eth", "xlm", "sol", "matic", "bnb", "avax"]);
+const WRAPPED_ALIASES = new Set(["wrapped", "weth", "wrapped-native", "wrappednative", "wxlm", "wsol"]);
+
+/**
+ * Normalizes a node identifier of the form `ASSET:chain` (or `ASSET:chain:address`).
+ * Native and wrapped-native identifiers are canonicalized so that equivalent
+ * representations (e.g. `native:ethereum`, `ETH:ethereum`, `WETH:ethereum`) resolve
+ * to the same canonical asset symbol.
+ */
+export function normalizeNodeId(nodeId: string, registry?: AssetRegistry): string {
+  if (typeof nodeId !== "string") return nodeId;
+  const parts = nodeId.split(":");
+  if (parts.length < 2) {
+    return nodeId;
+  }
+  const rawAsset = parts[0].trim();
+  const chainId = parts[1].trim().toLowerCase();
+  const rest = parts.slice(2);
+
+  let asset = rawAsset;
+  const lower = rawAsset.toLowerCase();
+
+  if (registry) {
+    const chain = registry.chains.find((c) => c.chainId.toLowerCase() === chainId);
+    if (chain) {
+      if (NATIVE_ALIASES.has(lower) || lower === chain.nativeSymbol.toLowerCase()) {
+        asset = chain.nativeSymbol;
+      } else if (
+        WRAPPED_ALIASES.has(lower) ||
+        (chain.wrappedNativeSymbol && lower === chain.wrappedNativeSymbol.toLowerCase())
+      ) {
+        asset = chain.wrappedNativeSymbol ?? rawAsset;
+      }
+    }
+  } else {
+    if (NATIVE_ALIASES.has(lower)) {
+      asset = "NATIVE";
+    } else if (WRAPPED_ALIASES.has(lower)) {
+      asset = "WRAPPED_NATIVE";
+    }
+  }
+
+  return [asset, chainId, ...rest].join(":");
+}
+
+function parseNode(nodeId: string): { asset: string; chainId: string; address?: string } | null {
+  if (typeof nodeId !== "string") return null;
+  const parts = nodeId.split(":");
+  if (parts.length < 2) {
+    return null;
+  }
+  const asset = parts[0].trim();
+  const chainId = parts[1].trim().toLowerCase();
+  const address = parts.length > 2 ? parts.slice(2).join(":") : undefined;
+  if (!asset || !chainId) {
+    return null;
+  }
+  return { asset, chainId, address };
+}
+
+/**
+ * Validates a single hop against the supported chain/asset registry.
+ * Returns a list of issues; an empty list means the hop is valid.
+ */
+export function validateHop(
+  edge: GraphEdge,
+  registry: AssetRegistry,
+  now: number = Date.now(),
+): HopValidationIssue[] {
+  const issues: HopValidationIssue[] = [];
+  const push = (reason: string) =>
+    issues.push({ edgeId: edge.id, sourceNode: edge.sourceNode, targetNode: edge.targetNode, reason });
+
+  if (!edge || typeof edge !== "object") {
+    push("malformed edge");
+    return issues;
+  }
+  if (typeof edge.provider !== "string" || edge.provider.trim().length === 0) {
+    push("malformed provider");
+  }
+  if (typeof edge.fee !== "number" || !Number.isFinite(edge.fee) || edge.fee < 0) {
+    push("invalid fee");
+  }
+  if (typeof edge.latencyMs !== "number" || !Number.isFinite(edge.latencyMs) || edge.latencyMs < 0) {
+    push("invalid latency");
+  }
+  if (typeof edge.liquidity !== "number" || !Number.isFinite(edge.liquidity)) {
+    push("invalid liquidity");
+  }
+  if (edge.validUntil !== undefined) {
+    if (typeof edge.validUntil !== "number" || !Number.isFinite(edge.validUntil)) {
+      push("invalid validity window");
+    } else if (edge.validUntil <= now) {
+      push("expired validity window");
+    }
+  }
+
+  const source = parseNode(edge.sourceNode);
+  const target = parseNode(edge.targetNode);
+  if (!source || !target) {
+    push("malformed node identifier");
+    return issues;
+  }
+
+  const sourceChain = registry.chains.find((c) => c.chainId.toLowerCase() === source.chainId);
+  const targetChain = registry.chains.find((c) => c.chainId.toLowerCase() === target.chainId);
+  if (!sourceChain) {
+    push(`unsupported source chain: ${source.chainId}`);
+  }
+  if (!targetChain) {
+    push(`unsupported target chain: ${target.chainId}`);
+  }
+  if (!sourceChain || !targetChain) {
+    return issues;
+  }
+
+  const findAsset = (chain: SupportedChain, asset: string, address?: string): SupportedAsset | undefined => {
+    const lower = asset.toLowerCase();
+    return chain.assets.find((a) => {
+      if (address && a.address && a.address.toLowerCase() === address.toLowerCase()) {
+        return true;
+      }
+      if (a.symbol.toLowerCase() === lower) {
+        return true;
+      }
+      if (a.kind === "native" && NATIVE_ALIASES.has(lower)) {
+        return true;
+      }
+      if (a.kind === "wrapped-native" && WRAPPED_ALIASES.has(lower)) {
+        return true;
+      }
+      return false;
+    });
+  };
+
+  const sourceAsset = findAsset(sourceChain, source.asset, source.address);
+  const targetAsset = findAsset(targetChain, target.asset, target.address);
+  if (!sourceAsset) {
+    push(`unsupported source asset: ${source.asset} on ${source.chainId}`);
+  }
+  if (!targetAsset) {
+    push(`unsupported target asset: ${target.asset} on ${target.chainId}`);
+  }
+  if (sourceAsset && (!Number.isInteger(sourceAsset.decimals) || sourceAsset.decimals < 0 || sourceAsset.decimals > 36)) {
+    push(`invalid decimals for source asset: ${sourceAsset.symbol}`);
+  }
+  if (targetAsset && (!Number.isInteger(targetAsset.decimals) || targetAsset.decimals < 0 || targetAsset.decimals > 36)) {
+    push(`invalid decimals for target asset: ${targetAsset.symbol}`);
+  }
+
+  return issues;
+}
+
 export type SupportedRegistry = Record<string, readonly string[]>;
 
 /**
@@ -262,12 +470,15 @@ export class PathFinder {
   private readonly edges: Map<string, GraphEdge[]> = new Map();
   private readonly diagnostics: RejectionDiagnostic[] = [];
   private readonly registry: SupportedAssetRegistry;
+  private assetRegistry?: AssetRegistry;
+  private readonly rejectedHops: HopValidationIssue[] = [];
   private readonly hooks: PathFinderHooks;
   private readonly circuits: Map<string, ProviderCircuitState> = new Map();
   private readonly maxExpansions: number;
 
-  constructor(options: SupportedAssetRegistry | {
+  constructor(options: SupportedAssetRegistry | AssetRegistry | {
     registry?: SupportedRegistry;
+    assetRegistry?: AssetRegistry;
     hooks?: PathFinderHooks;
     maxExpansions?: number;
   } = {}) {
@@ -277,6 +488,8 @@ export class PathFinder {
       this.maxExpansions = DEFAULT_MAX_EXPANSIONS;
       return;
     }
+    if ("chains" in options) options = { assetRegistry: options };
+    this.assetRegistry = options.assetRegistry;
     const assetsByChain = new Map(
       Object.entries(options.registry ?? DEFAULT_SUPPORTED_REGISTRY).map(
         ([chain, assets]) => [normalizeChainId(chain), new Set(assets.map(normalizeAssetId))] as const,
@@ -351,6 +564,14 @@ export class PathFinder {
     this.diagnostics.length = 0;
   }
 
+  private checkNode(nodeId: string): ReturnType<typeof isSupportedNode> {
+    if (!this.assetRegistry) return isSupportedNode(nodeId, this.registry);
+    const node = parseNode(normalizeNodeId(nodeId, this.assetRegistry));
+    if (!node) return { ok: false, reason: "malformed-edge" };
+    const chain = this.assetRegistry.chains.find(entry => entry.chainId.toLowerCase() === node.chainId);
+    return { ok: Boolean(chain?.assets.some(asset => asset.symbol.toUpperCase() === node.asset.toUpperCase())) };
+  }
+
   private recordRejection(diagnostic: RejectionDiagnostic): void {
     this.diagnostics.push(diagnostic);
   }
@@ -364,25 +585,31 @@ export class PathFinder {
       this.recordRejection({ reason: "malformed-edge", edge, detail: "Edge failed structural validation" });
       return;
     }
-    const sourceCheck = isSupportedNode(edge.sourceNode, this.registry);
-    if (!sourceCheck.ok) {
-      this.recordRejection({
-        reason: sourceCheck.reason ?? "unsupported-source-token",
-        edge,
-        nodeId: edge.sourceNode,
-        detail: "Source node is not supported by the registry",
-      });
-      return;
-    }
-    const targetCheck = isSupportedNode(edge.targetNode, this.registry);
-    if (!targetCheck.ok) {
-      this.recordRejection({
-        reason: targetCheck.reason ?? "unsupported-destination-token",
-        edge,
-        nodeId: edge.targetNode,
-        detail: "Destination node is not supported by the registry",
-      });
-      return;
+    if (this.assetRegistry) {
+      const rejected = validateHop(edge, this.assetRegistry);
+      if (rejected.length) {
+        this.rejectedHops.push(...rejected);
+        return;
+      }
+      edge = {
+        ...edge,
+        sourceNode: normalizeNodeId(edge.sourceNode, this.assetRegistry),
+        targetNode: normalizeNodeId(edge.targetNode, this.assetRegistry),
+      };
+
+    } else {
+      for (const [endpoint, nodeId] of [["source", edge.sourceNode], ["destination", edge.targetNode]] as const) {
+        const check = this.checkNode(nodeId);
+        if (!check.ok) {
+          this.recordRejection({
+            reason: check.reason ?? (endpoint === "source" ? "unsupported-source-token" : "unsupported-destination-token"),
+            edge,
+            nodeId,
+            detail: `The ${endpoint} node is not supported by the registry`,
+          });
+          return;
+        }
+      }
     }
     const key = edge.sourceNode;
     const existing = this.edges.get(key) ?? [];
@@ -393,6 +620,15 @@ export class PathFinder {
   /**
    * Add multiple edges at once.
    */
+  setRegistry(registry: AssetRegistry): void {
+    this.assetRegistry = registry;
+    this.buildGraph([...this.edges.values()].flat());
+  }
+
+  getRejectedHops(): HopValidationIssue[] {
+    return [...this.rejectedHops];
+  }
+
   addEdges(edges: GraphEdge[]): void {
     for (const edge of edges) {
       this.addEdge(edge);
@@ -404,6 +640,7 @@ export class PathFinder {
    */
   buildGraph(edges: GraphEdge[]): void {
     this.edges.clear();
+    this.rejectedHops.length = 0;
     this.addEdges(edges);
   }
 
@@ -411,7 +648,8 @@ export class PathFinder {
    * Get all routes originating from a node.
    */
   getRoutesFrom(nodeId: string): GraphEdge[] {
-    return this.edges.get(nodeId) ?? [];
+    const key = this.assetRegistry ? normalizeNodeId(nodeId, this.assetRegistry) : nodeId;
+    return this.edges.get(key) ?? [];
   }
 
   /**
@@ -438,6 +676,10 @@ export class PathFinder {
     options: RoutingOptions = { strategy: "cheapest" },
     maxResults: number = 5,
   ): PathResult[] {
+    if (this.assetRegistry) {
+      sourceNodeId = normalizeNodeId(sourceNodeId, this.assetRegistry);
+      targetNodeId = normalizeNodeId(targetNodeId, this.assetRegistry);
+    }
     const startedAt = Date.now();
     const now = startedAt;
     this.clearDiagnostics();
@@ -466,7 +708,7 @@ export class PathFinder {
     };
 
     // Validate the requested endpoints against the registry before routing.
-    const sourceCheck = isSupportedNode(sourceNodeId, this.registry);
+    const sourceCheck = this.checkNode(sourceNodeId);
     if (!sourceCheck.ok) {
       this.recordRejection({
         reason: sourceCheck.reason ?? "unsupported-source-token",
@@ -478,7 +720,7 @@ export class PathFinder {
       this.emitTelemetry(telemetry);
       return results;
     }
-    const targetCheck = isSupportedNode(targetNodeId, this.registry);
+    const targetCheck = this.checkNode(targetNodeId);
     if (!targetCheck.ok) {
       this.recordRejection({
         reason: targetCheck.reason ?? "unsupported-destination-token",
@@ -581,7 +823,7 @@ export class PathFinder {
 
         // Validate the hop's source and target tokens against the registry.
         // Any unsupported intermediary token causes the hop to be dropped.
-        const hopSourceCheck = isSupportedNode(edge.sourceNode, this.registry);
+        const hopSourceCheck = this.checkNode(edge.sourceNode);
         if (!hopSourceCheck.ok) {
           reject("unsupported_asset");
           this.recordRejection({
@@ -592,7 +834,7 @@ export class PathFinder {
           });
           continue;
         }
-        const hopTargetCheck = isSupportedNode(edge.targetNode, this.registry);
+        const hopTargetCheck = this.checkNode(edge.targetNode);
         if (!hopTargetCheck.ok) {
           reject("unsupported_asset");
           const isIntermediary = edge.targetNode !== targetNodeId;
@@ -651,7 +893,7 @@ export class PathFinder {
         this.recordRejection({ reason: "malformed-edge", edge, detail: "Path contains a malformed edge" });
         return false;
       }
-      const sourceCheck = isSupportedNode(edge.sourceNode, this.registry);
+      const sourceCheck = this.checkNode(edge.sourceNode);
       if (!sourceCheck.ok) {
         this.recordRejection({
           reason: sourceCheck.reason ?? "unsupported-source-token",
@@ -661,7 +903,7 @@ export class PathFinder {
         });
         return false;
       }
-      const targetCheck = isSupportedNode(edge.targetNode, this.registry);
+      const targetCheck = this.checkNode(edge.targetNode);
       if (!targetCheck.ok) {
         const isIntermediary = edge.targetNode !== targetNodeId;
         this.recordRejection({

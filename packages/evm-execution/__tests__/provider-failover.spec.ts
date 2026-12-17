@@ -1,3 +1,4 @@
+import { ethers } from 'ethers';
 import { EVMProviderFailoverManager } from '../src/provider-failover';
 
 describe('EVM Execution Provider Failover & Health Scoring (#1317)', () => {
@@ -31,7 +32,7 @@ describe('EVM Execution Provider Failover & Health Scoring (#1317)', () => {
     expect(best.id).toBe('secondary-node');
   });
 
-  it('should recover primary node after cooldown period expires', async () => {
+  it('requires a successful recovery probe after cooldown', async () => {
     // Fail primary node to trigger cooldown
     failoverManager.recordFailure('primary-node', 'Server Error');
     failoverManager.recordFailure('primary-node', 'Server Error');
@@ -40,9 +41,14 @@ describe('EVM Execution Provider Failover & Health Scoring (#1317)', () => {
     // Wait for cooldown period (1000ms)
     await new Promise((resolve) => setTimeout(resolve, 1100));
 
-    // Primary should be available for trial recovery
-    const best = failoverManager.getBestProvider();
-    expect(best.id).toBe('primary-node');
+    expect(failoverManager.getBestProvider().id).toBe('secondary-node');
+    const probe = jest.spyOn(ethers.JsonRpcProvider.prototype, 'getBlockNumber').mockResolvedValue(1);
+    try {
+      await expect(failoverManager.probeNode('primary-node')).resolves.toBe(true);
+      expect(failoverManager.getNodeStatus().find(s => s.id === 'primary-node')?.circuitState).toBe('closed');
+    } finally {
+      probe.mockRestore();
+    }
   });
 
   it('should reward successful requests and increase health score', () => {

@@ -42,6 +42,60 @@ export class InvalidChainPairError extends Error {
 }
 
 /**
+ * Error thrown when a hop (chain/asset) fails registry validation.
+ */
+export class InvalidHopError extends Error {
+  constructor(
+    public hopIndex: number,
+    public reason: string,
+  ) {
+    super(`Invalid hop at index ${hopIndex}: ${reason}`);
+    this.name = 'InvalidHopError';
+  }
+}
+
+/**
+ * Normalized asset identifier. Native tokens are represented with the
+ * sentinel address `0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE` so that native
+ * and wrapped-native representations of the same underlying asset can be
+ * compared and validated consistently.
+ */
+export interface NormalizedAsset {
+  chainId: number;
+  /** Lowercased address, or the native sentinel for native tokens. */
+  address: string;
+  symbol: string;
+  decimals: number;
+  isNative: boolean;
+  /** Address of the wrapped-native token on this chain, if known. */
+  wrappedAddress?: string;
+}
+
+/**
+ * A single hop in a route: a chain plus the asset being moved on that chain.
+ */
+export interface RouteHop {
+  chainId: number | string;
+  asset: string;
+  symbol?: string;
+  decimals?: number;
+}
+
+/**
+ * Result of validating a route's hops against the registry.
+ */
+export interface HopValidationResult {
+  isValid: boolean;
+  errors: string[];
+  warnings: string[];
+  normalizedHops: NormalizedAsset[];
+}
+
+export const NATIVE_TOKEN_SENTINEL = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+const NATIVE_ALIASES = new Set(['native', 'eth', 'ether', '0x0000000000000000000000000000000000000000', NATIVE_TOKEN_SENTINEL]);
+const ADDRESS_REGEX = /^0x[0-9a-fA-F]{40}$/;
+
+/**
  * Validation result with detailed error information
  */
 export interface ChainValidationResult {
@@ -174,6 +228,9 @@ export class ChainValidator {
     }],
   ]);
 
+  // Supported asset registry: chainId -> (lowercased address -> asset metadata)
+  private readonly assetRegistry: Map<number, Map<string, NormalizedAsset>> = new Map();
+
   // Bridge compatibility matrix
   private readonly bridgeCompatibilities: BridgeCompatibility[] = [
     {
@@ -225,6 +282,181 @@ export class ChainValidator {
     },
   ];
 
+  constructor() {
+    this.seedAssetRegistry();
+  }
+
+  /**
+   * Seed the asset registry with native and wrapped-native assets for each
+   * supported chain. Wrapped-native addresses are canonical per chain.
+   */
+  private seedAssetRegistry(): void {
+    const wrappedNative: Record<number, { address: string; symbol: string }> = {
+      1: { address: '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', symbol: 'WETH' },
+      137: { address: '0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270', symbol: 'WMATIC' },
+      56: { address: '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c', symbol: 'WBNB' },
+      42161: { address: '0x82af49447d8a07e3bd95bd0d56f35241523fbab1', symbol: 'WETH' },
+      10: { address: '0x4200000000000000000000000000000000000006', symbol: 'WETH' },
+      8453: { address: '0x4200000000000000000000000000000000000006', symbol: 'WETH' },
+      43114: { address: '0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7', symbol: 'WAVAX' },
+      100: { address: '0xe91d153e0b41518a2ce8dd3d7944fa863463a97d', symbol: 'WXDAI' },
+    };
+
+    for (const chain of this.chainRegistry.values()) {
+      const assets = new Map<string, NormalizedAsset>();
+      const wrapped = wrappedNative[chain.chainId];
+
+      assets.set(NATIVE_TOKEN_SENTINEL, {
+        chainId: chain.chainId,
+        address: NATIVE_TOKEN_SENTINEL,
+        symbol: chain.nativeCurrency.symbol,
+        decimals: chain.nativeCurrency.decimals,
+        isNative: true,
+        wrappedAddress: wrapped?.address,
+      });
+
+      if (wrapped) {
+        assets.set(wrapped.address, {
+          chainId: chain.chainId,
+          address: wrapped.address,
+          symbol: wrapped.symbol,
+          decimals: chain.nativeCurrency.decimals,
+          isNative: false,
+          wrappedAddress: wrapped.address,
+        });
+      }
+
+      this.assetRegistry.set(chain.chainId, assets);
+    }
+  }
+
+  /**
+   * Register an additional supported asset on a chain.
+   */
+  registerAsset(chainId: number, asset: Omit<NormalizedAsset, 'chainId' | 'address'> & { address: string }): void {
+    if (!this.chainRegistry.has(chainId)) {
+      throw new Error(`Cannot register asset on unsupported chain ${chainId}`);
+    }
+    const address = asset.address.toLowerCase();
+    if (!ADDRESS_REGEX.test(address)) {
+      throw new Error(`Malformed asset address: ${asset.address}`);
+    }
+    const assets = this.assetRegistry.get(chainId)!;
+    assets.set(address, { ...asset, chainId, address });
+  }
+
+  /**
+   * Normalize a raw asset identifier (native alias, sentinel, or address) into
+   * a canonical NormalizedAsset for the given chain. Returns undefined if the
+   * identifier is malformed or not in the supported asset registry.
+   */
+  normalizeAsset(chainId: number, rawAsset: string): NormalizedAsset | undefined {
+    if (typeof rawAsset !== 'string' || rawAsset.trim().length === 0) {
+      return undefined;
+    }
+    const assets = this.assetRegistry.get(chainId);
+    if (!assets) return undefined;
+
+    const trimmed = rawAsset.trim();
+    const lower = trimmed.toLowerCase();
+
+    if (NATIVE_ALIASES.has(lower)) {
+      return assets.get(NATIVE_TOKEN_SENTINEL);
+    }
+
+    if (!ADDRESS_REGEX.test(trimmed)) {
+      return undefined;
+    }
+
+    return assets.get(lower);
+  }
+
+  /**
+   * Validate every hop of a route against the supported chain/asset registry.
+   * Rejects unsupported chains, malformed provider data, and unsupported assets.
+   */
+  validateRouteHops(hops: RouteHop[]): HopValidationResult {
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    const normalizedHops: NormalizedAsset[] = [];
+
+    if (!Array.isArray(hops) || hops.length === 0) {
+      return {
+        isValid: false,
+        errors: ['Route must contain at least one hop'],
+        warnings,
+        normalizedHops,
+      };
+    }
+
+    hops.forEach((hop, index) => {
+      if (!hop || typeof hop !== 'object') {
+        errors.push(`Hop ${index}: malformed hop data`);
+        return;
+      }
+
+      const chainId = typeof hop.chainId === 'string' ? Number(hop.chainId) : hop.chainId;
+      if (!Number.isInteger(chainId) || !this.chainRegistry.has(chainId)) {
+        errors.push(`Hop ${index}: unsupported chain ID ${String(hop.chainId)}`);
+        return;
+      }
+
+      if (typeof hop.asset !== 'string') {
+        errors.push(`Hop ${index}: malformed asset identifier`);
+        return;
+      }
+
+      const normalized = this.normalizeAsset(chainId, hop.asset);
+      if (!normalized) {
+        errors.push(`Hop ${index}: asset ${hop.asset} is not supported on chain ${chainId}`);
+        return;
+      }
+
+      if (hop.symbol && hop.symbol.toUpperCase() !== normalized.symbol.toUpperCase()) {
+        warnings.push(
+          `Hop ${index}: provider symbol ${hop.symbol} differs from registry symbol ${normalized.symbol}`,
+        );
+      }
+
+      if (hop.decimals !== undefined && hop.decimals !== normalized.decimals) {
+        errors.push(
+          `Hop ${index}: provider decimals ${hop.decimals} do not match registry decimals ${normalized.decimals}`,
+        );
+        return;
+      }
+
+      normalizedHops.push(normalized);
+    });
+
+    // Adjacent hops must not repeat the same chain (no self-loops).
+    for (let i = 1; i < normalizedHops.length; i++) {
+      if (normalizedHops[i].chainId === normalizedHops[i - 1].chainId) {
+        errors.push(`Hop ${i}: consecutive hops on the same chain ${normalizedHops[i].chainId}`);
+      }
+    }
+
+    return {
+      isValid: errors.length === 0,
+      errors,
+      warnings,
+      normalizedHops,
+    };
+  }
+
+  /**
+   * Validate route hops and throw InvalidHopError on the first failure.
+   */
+  validateRouteHopsOrThrow(hops: RouteHop[]): NormalizedAsset[] {
+    const result = this.validateRouteHops(hops);
+    if (!result.isValid) {
+      const firstError = result.errors[0] ?? 'Unknown hop validation error';
+      const match = /^Hop (\d+):/.exec(firstError);
+      const hopIndex = match ? Number(match[1]) : -1;
+      throw new InvalidHopError(hopIndex, result.errors.join('; '));
+    }
+    return result.normalizedHops;
+  }
+
   /**
    * Validate chain pair and return comprehensive validation result
    */
@@ -236,8 +468,18 @@ export class ChainValidator {
     const warnings: string[] = [];
 
     // Convert string chain IDs to numbers if needed
-    const fromId = typeof fromChainId === 'string' ? parseInt(fromChainId) : fromChainId;
-    const toId = typeof toChainId === 'string' ? parseInt(toChainId) : toChainId;
+    const fromId = typeof fromChainId === 'string' ? Number(fromChainId) : fromChainId;
+    const toId = typeof toChainId === 'string' ? Number(toChainId) : toChainId;
+
+    if (!Number.isInteger(fromId) || !Number.isInteger(toId)) {
+      errors.push('Chain IDs must be valid integers');
+      return {
+        isValid: false,
+        errors,
+        warnings,
+        supportedBridges: [],
+      };
+    }
 
     // Check if chains exist in registry
     const fromChain = this.chainRegistry.get(fromId);
@@ -368,6 +610,21 @@ export class ChainValidator {
    */
   isChainSupported(chainId: number): boolean {
     return this.chainRegistry.has(chainId);
+  }
+
+  /**
+   * Checks if an asset is supported on a chain (native aliases and
+   * wrapped-native identifiers are normalized before lookup).
+   */
+  isAssetSupported(chainId: number, asset: string): boolean {
+    return this.normalizeAsset(chainId, asset) !== undefined;
+  }
+
+  /**
+   * Returns the wrapped-native address for a chain, if known.
+   */
+  getWrappedNativeAddress(chainId: number): string | undefined {
+    return this.assetRegistry.get(chainId)?.get(NATIVE_TOKEN_SENTINEL)?.wrappedAddress;
   }
 
   /**

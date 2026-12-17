@@ -115,8 +115,16 @@ function isNonEmptyString(value: unknown): value is string {
  * Validates a locked route against execution-time preconditions.
  * Returns a refusal reason when the route is unsafe to lock, otherwise null.
  */
+export interface GuardedLockedBridgeRoute extends LockedBridgeRoute {
+  validUntil?: number;
+  validFrom?: number;
+  chainId?: string | number;
+  contractTargets?: readonly string[];
+  contractTarget?: string;
+}
+
 export function validateRouteForLock(
-  route: LockedBridgeRoute,
+  route: GuardedLockedBridgeRoute,
   preconditions: RouteLockPreconditions,
   providerStatus: ProviderProbeStatus,
 ): { reason: RouteLockRefusalReason; message: string } | null {
@@ -158,7 +166,7 @@ export function validateRouteForLock(
       message: `Route "${route.routeId}" expired at ${new Date(validUntil).toISOString()}; refusing to lock.`,
     };
   }
-  const validFrom = (route as { validFrom?: number }).validFrom;
+  const validFrom = route.validFrom;
   if (typeof validFrom === 'number' && Number.isFinite(validFrom) && validFrom - skew > now) {
     return {
       reason: 'invalid_route',
@@ -167,7 +175,7 @@ export function validateRouteForLock(
   }
 
   // Chain id revalidation.
-  const routeChainId = (route as { chainId?: string | number }).chainId;
+  const routeChainId = route.chainId;
   if (routeChainId === undefined || routeChainId === null) {
     return {
       reason: 'chain_id_mismatch',
@@ -182,10 +190,7 @@ export function validateRouteForLock(
   }
 
   // Contract target revalidation against the allow-list.
-  const targets = (route as { contractTargets?: readonly string[] }).contractTargets
-    ?? ((route as { contractTarget?: string }).contractTarget
-      ? [(route as { contractTarget: string }).contractTarget]
-      : []);
+  const targets = route.contractTargets ?? (route.contractTarget ? [route.contractTarget] : []);
   if (!Array.isArray(targets) || targets.length === 0) {
     return {
       reason: 'contract_target_mismatch',
@@ -228,7 +233,7 @@ export class GuardedStellarBridgeRouteLockService extends StellarBridgeRouteLock
    */
   async acquireGuardedLock(
     executionId: string,
-    route: LockedBridgeRoute,
+    route: GuardedLockedBridgeRoute,
     preconditions: RouteLockPreconditions,
   ): Promise<RouteLockAcquisitionResult> {
     const providerId = route?.providerId;
@@ -252,8 +257,8 @@ export class GuardedStellarBridgeRouteLockService extends StellarBridgeRouteLock
       };
     }
 
-    const lock = await this.acquireLock(executionId, route);
-    if (!lock || (lock as { ok?: boolean }).ok === false) {
+    const lock = this.acquire(executionId, route);
+    if (!lock.acquired) {
       return {
         ok: false,
         reason: 'invalid_route',
@@ -479,11 +484,11 @@ export class RouteRevalidationService {
     }
     const lock = record as RouteLockRecord;
 
-    if (lock.status === 'consumed') {
+    if (lock.status === 'released') {
       fail('ROUTE_LOCK_CONSUMED', 'Route lock has already been consumed');
     }
-    if (lock.status === 'expired' || (lock.expiresAtMs !== undefined && inputs.nowMs > lock.expiresAtMs)) {
-      fail('ROUTE_LOCK_EXPIRED', 'Route lock has expired', { expiresAtMs: lock.expiresAtMs });
+    if (lock.status === 'expired' || inputs.nowMs >= lock.expiresAt) {
+      fail('ROUTE_LOCK_EXPIRED', 'Route lock has expired', { expiresAtMs: lock.expiresAt });
     }
 
     const route = lock.route as LockedBridgeRoute | undefined;

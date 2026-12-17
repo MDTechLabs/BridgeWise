@@ -16,6 +16,7 @@ export interface UseQuoteExpirationReturn {
   isCritical: boolean;  // <= 10s
   /** True only when the quote has a valid, non-expired expiry timestamp. */
   isValid: boolean;
+  isStale: boolean;
   /** True when the expiry value is missing or unparseable. */
   isInvalid: boolean;
   /** True when the quote is valid and safe to execute. */
@@ -26,7 +27,7 @@ export interface UseQuoteExpirationReturn {
 
 function toMs(val: string | number | Date | null | undefined): number | null {
   if (val === null || val === undefined) return null;
-  const ms = new Date(val).getTime();
+  const ms = typeof val === "number" && val < 1e12 ? val * 1000 : new Date(val).getTime();
   return Number.isFinite(ms) ? ms : null;
 }
 
@@ -125,6 +126,7 @@ export function useQuoteExpiration({
     isWarning: isValid && secondsLeft <= 30,
     isCritical: isValid && secondsLeft <= 10,
     isValid,
+    isStale: !isValid,
     isInvalid,
     isExecutable: isValid,
     formattedTime: formatTime(secondsLeft),

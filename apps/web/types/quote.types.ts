@@ -1,15 +1,90 @@
+/**
+ * Canonical asset identifier.
+ *
+ * Native tokens are normalized to a single sentinel address per chain
+ * (see `NATIVE_TOKEN_ADDRESS`) so that "ETH", "native", and the zero address
+ * all resolve to the same identifier. Wrapped-native tokens keep their real
+ * contract address and are flagged via `isWrappedNative` so callers can
+ * distinguish them from the underlying native asset.
+ */
+export interface AssetIdentifier {
+  chainId: number;
+  /** Lowercased contract address, or NATIVE_TOKEN_ADDRESS for native assets. */
+  address: string;
+  symbol: string;
+  decimals: number;
+  /** True when this asset is the chain's native gas token. */
+  isNative: boolean;
+  /** True when this asset is the wrapped form of the chain's native token. */
+  isWrappedNative: boolean;
+}
+
+/** Sentinel address used to represent a chain's native token. */
+export const NATIVE_TOKEN_ADDRESS = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+
+/** A single hop in a route, validated against the supported asset registry. */
+export interface RouteHop {
+  chainId: number;
+  /** Bridge / protocol performing this hop. */
+  protocol: string;
+  sourceAsset: AssetIdentifier;
+  destinationAsset: AssetIdentifier;
+  /** Contract the user (or relayer) must approve/interact with for this hop. */
+  targetContract: string;
+}
+
+/**
+ * Stable identity for a route. Two quotes with the same `routeId` are
+ * considered comparable for snapshot/regression purposes.
+ */
 export interface RouteIdentity {
-  /** Stable, deterministic identifier for the route (chain/token/venue tuple). */
   routeId: string;
-  /** Provider or venue that produced the route. */
-  provider: string;
-  /** Ordered list of hop identifiers (e.g. bridge, swap, relayer). */
-  hops: string[];
-  /** Chain IDs (numeric) for the source and destination legs. */
+  hops: RouteHop[] | string[];
+  provider?: string;
+  contractTargets?: string[];
   sourceChainId?: number;
   destinationChainId?: number;
-  /** Canonical contract targets the route will interact with. */
-  contractTargets?: string[];
+  sourceAsset?: AssetIdentifier;
+  destinationAsset?: AssetIdentifier;
+}
+
+/**
+ * Explicit decomposition of a quote's amounts so the UI can distinguish
+ * principal, fees, gas and the guaranteed minimum received amount.
+ * All amounts are decimal strings in the smallest unit of their asset.
+ */
+export interface QuoteAmountBreakdown {
+  /** Amount the user sends (principal). */
+  principal: string;
+  /** Total fees charged by the bridge/protocol. */
+  totalFees: string;
+  /** Portion of fees attributable to network/gas costs. */
+  gas: string;
+  /** Portion of fees attributable to the bridge protocol. */
+  bridgeFee: string;
+  /** Portion of fees attributable to network fees (non-gas). */
+  networkFee: string;
+  /** Gross output before slippage protection. */
+  grossOutput: string;
+  /** Minimum amount the user is guaranteed to receive after slippage. */
+  minimumReceived: string;
+  /** Slippage tolerance applied, in basis points (e.g. 50 = 0.5%). */
+  slippageBps: number;
+  /** Asset the amounts are denominated in (output asset for output fields). */
+  outputAsset: AssetIdentifier;
+}
+
+/**
+ * Bounded validity window for a quote. Quotes outside this window must be
+ * treated as stale and re-fetched before execution.
+ */
+export interface QuoteValidityWindow {
+  /** Unix ms timestamp when the quote was produced. */
+  issuedAt: number;
+  /** Unix ms timestamp after which the quote is stale. */
+  expiresAt: number;
+  /** Maximum age in ms the quote may be used for execution. */
+  maxAgeMs: number;
 }
 
 export interface RouteValidityWindow {
@@ -82,6 +157,15 @@ export interface NormalizedQuote {
   destinationToken: string;
   inputAmount: string;
   outputAmount: string;
+  /** Canonical asset identifiers for source and destination. */
+  sourceAsset: AssetIdentifier;
+  destinationAsset: AssetIdentifier;
+  /** Stable route identity including validated hops. */
+  routeIdentity?: RouteIdentity;
+  /** Explicit decomposition of principal, fees, gas and minimum received. */
+  amounts: QuoteAmountBreakdown;
+  /** Bounded validity window for this quote. */
+  validity: QuoteValidityWindow;
   fee: {
     amount: string;
     currency: string;
@@ -108,7 +192,6 @@ export interface NormalizedQuote {
   expiresAt: number;
 
   // --- Route identity, validity and explainability (optional for backward compatibility) ---
-  routeIdentity?: RouteIdentity;
   validityWindow?: RouteValidityWindow;
   /** Principal amount sent by the user, excluding fees. */
   principal?: string;
@@ -147,6 +230,45 @@ export interface QuoteEstimate {
   sourceToken: string;
   /** Units for the destination-side amount (minimumReceived). */
   destinationToken: string;
+}
+
+/**
+ * Serializable snapshot of a quote comparison used for regression testing.
+ * Captures the decision inputs and normalized outputs without secrets.
+ */
+export interface QuoteComparisonSnapshot {
+  /** Schema version for forward/backward compatibility. */
+  version: number;
+  /** Deterministic identifier for the comparison scenario. */
+  scenarioId: string;
+  /** Input parameters that produced the quotes (no secrets). */
+  inputs: {
+    sourceChainId: number;
+    destinationChainId: number;
+    sourceAsset: AssetIdentifier;
+    destinationAsset: AssetIdentifier;
+    inputAmount: string;
+    slippageBps: number;
+  };
+  /** Captured quotes, ordered deterministically by routeId. */
+  quotes: Array<{
+    routeId: string;
+    bridgeName: string;
+    amounts: QuoteAmountBreakdown;
+    validity: QuoteValidityWindow;
+    estimatedTime: number;
+    reliability: number;
+    confidenceScore: number;
+    confidenceLevel: 'high' | 'medium' | 'low';
+    failureRisk: 'high' | 'medium' | 'low';
+    riskFactors: string[];
+  }>;
+  /** Route selected by the router, or null when no safe route exists. */
+  selectedRouteId: string | null;
+  /** Reason the selection was made (or rejected). */
+  decisionReason: string;
+  /** Unix ms timestamp when the snapshot was captured. */
+  capturedAt: number;
 }
 
 export interface QuoteRefreshConfig {
