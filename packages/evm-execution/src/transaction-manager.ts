@@ -16,14 +16,154 @@ export interface EVMTransactionPayload {
   maxPriorityFeePerGas: bigint;
 }
 
+/**
+ * Execution-time preconditions that must be revalidated immediately before
+ * any transaction (or replacement) is submitted. (#1667, #1668)
+ */
+export interface QuoteExecutionPreconditions {
+  /** Chain ID the quote was produced for. Must match the connected provider. */
+  chainId: number;
+  /** Route identity (opaque, non-secret) used for telemetry correlation. */
+  routeId: string;
+  /** Unix epoch milliseconds after which the quote is no longer valid. */
+  expiresAtMs: number;
+  /** Allowlisted contract targets the transaction is permitted to call. */
+  allowedTargets: string[];
+  /** Token address whose balance/allowance must be sufficient (optional for native transfers). */
+  tokenAddress?: string;
+  /** Minimum balance required for the sender (in token base units, or wei for native). */
+  minBalance?: bigint;
+  /** Spender address for allowance checks (defaults to the transaction target). */
+  spender?: string;
+  /** Minimum allowance required for the spender (in token base units). */
+  minAllowance?: bigint;
+}
+
+export interface ExecutionDecisionTelemetry {
+  routeId: string;
+  chainId: number;
+  target: string;
+  outcome: 'approved' | 'rejected';
+  reason?: string;
+  quoteAgeMs?: number;
+  timestampMs: number;
+}
+
 export class EVMTransactionManager {
   private replacementAttempts = new Map<number, number>(); // Nonce -> count
+  private readonly telemetrySink?: (event: ExecutionDecisionTelemetry) => void;
 
   constructor(
     private readonly provider: ethers.JsonRpcProvider,
     private readonly wallet: ethers.Wallet,
-    private readonly config: FeeCapConfig
-  ) {}
+    private readonly config: FeeCapConfig,
+    telemetrySink?: (event: ExecutionDecisionTelemetry) => void
+  ) {
+    this.telemetrySink = telemetrySink;
+  }
+
+  /**
+   * Records sanitized decision telemetry. Never includes secrets, signatures or
+   * raw calldata. (#1667)
+   */
+  private recordDecision(event: ExecutionDecisionTelemetry): void {
+    try {
+      this.telemetrySink?.(event);
+    } catch {
+      // Telemetry must never break execution.
+    }
+  }
+
+  /**
+   * Revalidates chain ID, contract targets, balances, allowances and route
+   * validity/expiry immediately before submission. Throws on any violation.
+   * (#1667, #1668)
+   */
+  public async revalidatePreconditions(
+    target: string,
+    preconditions: QuoteExecutionPreconditions,
+    nowMs: number = Date.now()
+  ): Promise<void> {
+    const reject = (reason: string, quoteAgeMs?: number): never => {
+      this.recordDecision({
+        routeId: preconditions.routeId,
+        chainId: preconditions.chainId,
+        target,
+        outcome: 'rejected',
+        reason,
+        quoteAgeMs,
+        timestampMs: nowMs,
+      });
+      throw new Error(`[PRECONDITION_FAILED] ${reason}`);
+    };
+
+    // 1. Route validity / expiry (stale quote guard)
+    if (!Number.isFinite(preconditions.expiresAtMs) || preconditions.expiresAtMs <= nowMs) {
+      reject('Quote expired or has invalid validity window', nowMs - (preconditions.expiresAtMs - 1));
+    }
+
+    // 2. Chain ID must match the connected provider
+    const network = await this.provider.getNetwork();
+    const actualChainId = Number(network.chainId);
+    if (actualChainId !== preconditions.chainId) {
+      reject(`Chain ID mismatch: expected ${preconditions.chainId}, got ${actualChainId}`);
+    }
+
+    // 3. Contract target must be allowlisted
+    const normalizedTarget = ethers.getAddress(target);
+    const allowed = preconditions.allowedTargets.map((t) => {
+      try {
+        return ethers.getAddress(t);
+      } catch {
+        return t;
+      }
+    });
+    if (!allowed.includes(normalizedTarget)) {
+      reject(`Target ${normalizedTarget} is not in the allowlisted route targets`);
+    }
+
+    // 4. Balance check (native or ERC-20)
+    if (preconditions.minBalance !== undefined) {
+      if (preconditions.tokenAddress) {
+        const token = new ethers.Contract(
+          ethers.getAddress(preconditions.tokenAddress),
+          ['function balanceOf(address) view returns (uint256)'],
+          this.provider
+        );
+        const balance: bigint = await token.balanceOf(this.wallet.address);
+        if (balance < preconditions.minBalance) {
+          reject(`Insufficient token balance: have ${balance}, need ${preconditions.minBalance}`);
+        }
+      } else {
+        const balance = await this.provider.getBalance(this.wallet.address);
+        if (balance < preconditions.minBalance) {
+          reject(`Insufficient native balance: have ${balance}, need ${preconditions.minBalance}`);
+        }
+      }
+    }
+
+    // 5. Allowance check (ERC-20 only)
+    if (preconditions.minAllowance !== undefined && preconditions.tokenAddress) {
+      const spender = ethers.getAddress(preconditions.spender ?? normalizedTarget);
+      const token = new ethers.Contract(
+        ethers.getAddress(preconditions.tokenAddress),
+        ['function allowance(address,address) view returns (uint256)'],
+        this.provider
+      );
+      const allowance: bigint = await token.allowance(this.wallet.address, spender);
+      if (allowance < preconditions.minAllowance) {
+        reject(`Insufficient allowance for spender ${spender}: have ${allowance}, need ${preconditions.minAllowance}`);
+      }
+    }
+
+    this.recordDecision({
+      routeId: preconditions.routeId,
+      chainId: preconditions.chainId,
+      target: normalizedTarget,
+      outcome: 'approved',
+      timestampMs: nowMs,
+    });
+  }
 
   /**
    * Enforces fee cap bounds on transaction parameters. (#1316)
@@ -46,8 +186,15 @@ export class EVMTransactionManager {
     nonce: number,
     originalMaxFee: bigint,
     originalPriorityFee: bigint,
-    txPayload: Omit<EVMTransactionPayload, 'nonce' | 'maxFeePerGas' | 'maxPriorityFeePerGas'>
+    txPayload: Omit<EVMTransactionPayload, 'nonce' | 'maxFeePerGas' | 'maxPriorityFeePerGas'>,
+    preconditions?: QuoteExecutionPreconditions
   ): Promise<ethers.TransactionResponse> {
+    // 0. Revalidate execution-time preconditions before any replacement is sent.
+    //    Fee bumping must never bypass chain/target/balance/allowance/expiry checks.
+    if (preconditions) {
+      await this.revalidatePreconditions(txPayload.to, preconditions);
+    }
+
     const attempts = (this.replacementAttempts.get(nonce) || 0) + 1;
 
     // 1. Guard against infinite replacement loops
@@ -82,6 +229,34 @@ export class EVMTransactionManager {
     };
 
     console.info(`[TX_REPLACEMENT] Submitting replacement for nonce ${nonce} (Attempt ${attempts}/${this.config.maxReplacementAttempts}) with maxFee: ${ethers.formatUnits(safeMaxFee, 'gwei')} Gwei`);
+
+    return await this.wallet.sendTransaction(tx);
+  }
+
+  /**
+   * Submits a fresh transaction after revalidating execution-time preconditions.
+   * Rejects expired quotes and unsafe targets before signing. (#1667, #1668)
+   */
+  public async submitTransaction(
+    txPayload: Omit<EVMTransactionPayload, 'nonce' | 'maxFeePerGas' | 'maxPriorityFeePerGas'>,
+    preconditions: QuoteExecutionPreconditions,
+    proposedMaxFee: bigint,
+    proposedPriorityFee: bigint
+  ): Promise<ethers.TransactionResponse> {
+    await this.revalidatePreconditions(txPayload.to, preconditions);
+
+    const { safeMaxFee, safePriorityFee } = this.validateAndCapFees(proposedMaxFee, proposedPriorityFee);
+    const nonce = await this.provider.getTransactionCount(this.wallet.address, 'pending');
+
+    const tx: ethers.TransactionRequest = {
+      to: txPayload.to,
+      data: txPayload.data,
+      value: txPayload.value,
+      nonce,
+      maxFeePerGas: safeMaxFee,
+      maxPriorityFeePerGas: safePriorityFee,
+      type: 2, // EIP-1559
+    };
 
     return await this.wallet.sendTransaction(tx);
   }

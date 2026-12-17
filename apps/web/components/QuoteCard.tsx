@@ -50,7 +50,26 @@ interface NormalizedQuote {
   confidenceLevel?: ConfidenceLevel;
   failureRisk?: FailureRisk;
   riskFactors?: string[];
+  /** ISO timestamp or epoch ms after which the quote is no longer valid. */
+  expiresAt?: string | number;
+  /** ISO timestamp or epoch ms when the quote was produced. */
+  quotedAt?: string | number;
 }
+
+const toTimestamp = (value?: string | number): number | null => {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? null : parsed;
+};
+
+const formatRemaining = (ms: number): string => {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes > 0) return `${minutes}m ${seconds.toString().padStart(2, '0')}s`;
+  return `${seconds}s`;
+};
 
 interface QuoteCardProps {
   quote: NormalizedQuote;
@@ -65,10 +84,29 @@ export const QuoteCard: React.FC<QuoteCardProps> = ({
   onSelect,
   isRefreshing = false
 }) => {
+  const [now, setNow] = React.useState<number>(() => Date.now());
+
+  React.useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const expiresAtMs = toTimestamp(quote.expiresAt);
+  const remainingMs = expiresAtMs !== null ? expiresAtMs - now : null;
+  const isExpired = remainingMs !== null && remainingMs <= 0;
+  const isExpiringSoon =
+    remainingMs !== null && remainingMs > 0 && remainingMs <= 30_000;
+
+  const bridgeFee = quote.fees?.bridge ?? 0;
+  const gasFee = quote.fees?.gas ?? 0;
+  const totalFees = quote.fees?.total ?? bridgeFee + gasFee;
+  const principal = quote.sourceAmount ?? '0';
+  const minReceived = quote.minReceivedAmount ?? quote.outputAmount ?? '0';
+
   const policy = quote.priceImpactPolicy;
   const isPolicyRejected = Boolean(policy?.rejected);
   const isUnsupported = Boolean(quote.unsupported);
-  const isBlocked = isPolicyRejected || isUnsupported;
+  const isBlocked = isExpired || isPolicyRejected || isUnsupported;
 
   const riskBorderClass =
     !isSelected && (isBlocked || quote.failureRisk === 'high')
@@ -77,15 +115,8 @@ export const QuoteCard: React.FC<QuoteCardProps> = ({
       ? 'border-yellow-300 hover:border-yellow-400'
       : 'border-gray-200 hover:border-gray-300';
 
-  const bridgeFee = quote.fees?.bridge ?? 0.5;
-  const gasFee = quote.fees?.gas ?? 2.0;
-  const totalFees = quote.fees?.total ?? bridgeFee + gasFee;
-  const principal = quote.sourceAmount || '100';
-
   const handleSelect = () => {
-    if (isBlocked) {
-      return;
-    }
+    if (isBlocked) return;
     onSelect();
   };
 
@@ -160,16 +191,16 @@ export const QuoteCard: React.FC<QuoteCardProps> = ({
           </span>
         </div>
         <div className="flex justify-between text-sm">
-          <span className="text-gray-600">Bridge Fee</span>
-          <span className="font-medium">
-            ${bridgeFee}
-          </span>
+          <span className="text-gray-600">Bridge / Protocol Fee</span>
+          <span className="font-medium">${bridgeFee}</span>
         </div>
         <div className="flex justify-between text-sm">
           <span className="text-gray-600">Gas Fee</span>
-          <span className="font-medium">
-            ${gasFee}
-          </span>
+          <span className="font-medium">${gasFee}</span>
+        </div>
+        <div className="flex justify-between text-sm font-semibold">
+          <span>Total Fees</span>
+          <span className="text-blue-600">${totalFees}</span>
         </div>
         {(quote.gasEstimate?.sourceNative || quote.gasEstimate?.destinationNative) && (
           <div className="flex justify-between text-xs text-gray-500">
@@ -189,19 +220,29 @@ export const QuoteCard: React.FC<QuoteCardProps> = ({
           </div>
         )}
         <div className="flex justify-between text-sm font-semibold">
-          <span>Total Fees</span>
-          <span className="text-blue-600">
-            ${totalFees}
-          </span>
-        </div>
-        <div className="flex justify-between text-sm font-semibold">
           <span>Minimum Received</span>
-          <span className="text-gray-900">
-            {quote.minReceivedAmount || quote.outputAmount || '99.50'}{' '}
-            {quote.minReceivedToken || quote.outputToken || 'USDC'}
+          <span className="text-green-600">
+            {minReceived} {quote.minReceivedToken || quote.outputToken || 'USDC'}
           </span>
         </div>
       </div>
+
+      {/* Quote Validity */}
+      {expiresAtMs !== null && (
+        <div
+          className={`mt-3 rounded-md px-3 py-2 text-xs font-medium ${
+            isExpired
+              ? 'bg-red-50 text-red-700'
+              : isExpiringSoon
+              ? 'bg-yellow-50 text-yellow-800'
+              : 'bg-green-50 text-green-700'
+          }`}
+        >
+          {isExpired
+            ? 'Quote expired — refresh to get a new quote'
+            : `Quote valid for ${formatRemaining(remainingMs ?? 0)}`}
+        </div>
+      )}
 
       {/* Price Impact Policy Warning / Rejection */}
       {policy && (policy.rejected || (policy.priceImpactBps !== undefined && policy.maxPriceImpactBps !== undefined && policy.priceImpactBps > policy.maxPriceImpactBps)) && (
@@ -279,7 +320,7 @@ export const QuoteCard: React.FC<QuoteCardProps> = ({
             handleSelect();
           }}
         >
-          {isBlocked
+          {isExpired ? 'Quote Expired' : isBlocked
             ? isUnsupported
               ? 'Unsupported Route'
               : 'Rejected by Policy'

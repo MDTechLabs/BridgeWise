@@ -72,7 +72,7 @@ export interface GraphEdge {
 /**
  * Identity of a route — uniquely describes what is being routed.
  */
-export interface RouteIdentity {
+export interface RoutePathIdentity {
   /** Source chain name (e.g. "stellar"). */
   sourceChain: string;
   /** Destination chain name (e.g. "ethereum"). */
@@ -177,8 +177,11 @@ export interface RouteDecisionTelemetry {
 export interface PathResult {
   /** The sequence of edges forming the path. */
   path: GraphEdge[];
+  routeId?: string;
+  validFrom?: number;
+  validUntil?: number;
   /** Identity of the route. */
-  routeIdentity?: RouteIdentity;
+  routeIdentity?: RoutePathIdentity;
   /** Explicit principal amount in source asset units. */
   principal?: number;
   /** Total estimated fee across all hops. */
@@ -237,4 +240,105 @@ export interface RoutingOptions {
   maxHops?: number;
   /** Hook validating assets/chains against the supported registry. */
   supportedRegistry?: SupportedRegistryHook;
+}
+
+/**
+ * Structured breakdown of a route estimate.
+ *
+ * All monetary values are expressed in the input asset's smallest unit
+ * (or the asset's native decimal units, consistently with the provider).
+ */
+export interface EstimateBreakdown {
+  /** Principal amount being transferred (input asset units). */
+  principal: number;
+  /** Bridge/protocol fees charged by providers (input asset units). */
+  bridgeFee: number;
+  /** Estimated gas cost for the execution (input asset units). */
+  gas: number;
+  /** Slippage allowance in basis points applied to the quote. */
+  slippageBps: number;
+  /** Minimum amount the recipient is guaranteed to receive after fees and slippage. */
+  minimumReceived: number;
+}
+
+/**
+ * Metadata describing how a route was validated against the supported
+ * chain/asset registry.
+ */
+export interface RegistryValidation {
+  /** Whether the route passed registry validation. */
+  valid: boolean;
+  /** Registry version or identifier used for validation. */
+  registryVersion?: string;
+  /** Human-readable reasons when validation failed. */
+  reasons?: string[];
+}
+
+/**
+ * Identity and validity window for a quoted route.
+ *
+ * Provider responses are untrusted; consumers must check `isQuoteValid`
+ * before using a quote for display or execution.
+ */
+export interface RouteIdentity {
+  /** Stable identifier for this quoted route. */
+  routeId: string;
+  /** Epoch milliseconds when the quote was issued. */
+  issuedAt: number;
+  /** Epoch milliseconds when the quote expires. */
+  expiresAt: number;
+  /** Chain ID the quote was produced for. */
+  chainId: number;
+  /** Registry validation metadata for the route's chains/assets. */
+  registryValidation?: RegistryValidation;
+}
+
+/**
+ * A fully described, time-bounded route quote.
+ */
+export interface RouteQuote extends RouteIdentity {
+  /** The sequence of edges forming the route. */
+  path: GraphEdge[];
+  /** Structured estimate breakdown. */
+  estimate: EstimateBreakdown;
+}
+
+/**
+ * Returns true when a quote's validity window is well-formed and still open
+ * at `now` (defaults to the current time).
+ */
+export function isQuoteValid(
+  quote: Pick<RouteIdentity, "issuedAt" | "expiresAt"> | null | undefined,
+  now: number = Date.now(),
+): boolean {
+  if (!quote) return false;
+  const { issuedAt, expiresAt } = quote;
+  if (!Number.isFinite(issuedAt) || !Number.isFinite(expiresAt)) return false;
+  if (expiresAt <= issuedAt) return false;
+  return now >= issuedAt && now < expiresAt;
+}
+
+/**
+ * Returns true when a quote has passed registry validation and its chain ID
+ * matches the expected chain (when provided).
+ */
+export function isRegistryValid(
+  quote: Pick<RouteIdentity, "chainId" | "registryValidation"> | null | undefined,
+  expectedChainId?: number,
+): boolean {
+  if (!quote) return false;
+  if (!Number.isInteger(quote.chainId) || quote.chainId <= 0) return false;
+  if (expectedChainId !== undefined && quote.chainId !== expectedChainId) return false;
+  return quote.registryValidation?.valid === true;
+}
+
+/**
+ * Returns true when a quote is both within its validity window and registry-valid.
+ */
+export function isQuoteUsable(
+  quote: (Pick<RouteIdentity, "issuedAt" | "expiresAt" | "chainId" | "registryValidation">) | null | undefined,
+  now: number = Date.now(),
+  expectedChainId?: number,
+): boolean {
+  return isQuoteValid(quote, now) && isRegistryValid(quote, expectedChainId);
 }

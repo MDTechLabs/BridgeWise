@@ -5,6 +5,8 @@ export interface Route {
   toTokenAddress: string;
   amountIn: string; // in wei or smallest unit
   amountOutMin: string; // minimum output amount
+  expectedOutput?: string; // quote-provided expected output amount (in wei or smallest unit)
+  validUntil?: number; // unix timestamp (ms) after which the quote is stale
   /** Quoted output amount from the provider (in wei or smallest unit). */
   amountOut?: string;
   /** Expected output at the reference/spot price (in wei or smallest unit). */
@@ -82,18 +84,51 @@ export function calculatePriceImpactBps(
  * Throws when required quote data is missing or malformed so callers never act on
  * placeholder estimates.
  */
-export function calculateSlippage(route: Route): SlippageEstimate {
+export function calculateSlippage(route: Route, now: number = Date.now()): SlippageEstimate {
+  if (!route || typeof route !== 'object') {
+    throw new Error('Invalid route: route must be an object');
+  }
+
+  if (
+    !Number.isInteger(route.fromChainId) ||
+    route.fromChainId <= 0 ||
+    !Number.isInteger(route.toChainId) ||
+    route.toChainId <= 0
+  ) {
+    throw new Error('Invalid route: chain IDs must be positive integers');
+  }
+
+  if (
+    typeof route.fromTokenAddress !== 'string' ||
+    route.fromTokenAddress.trim() === '' ||
+    typeof route.toTokenAddress !== 'string' ||
+    route.toTokenAddress.trim() === ''
+  ) {
+    throw new Error('Invalid route: token addresses must be non-empty strings');
+  }
+
+  if (route.validUntil !== undefined) {
+    if (typeof route.validUntil !== 'number' || !Number.isFinite(route.validUntil)) {
+      throw new Error('Invalid route: validUntil must be a finite timestamp');
+    }
+    if (route.validUntil <= now) {
+      throw new Error('Expired route: quote validity window has elapsed');
+    }
+  }
   const amountIn = parseAmount(route.amountIn);
   if (amountIn === null || amountIn <= 0n) {
     throw new Error('Invalid route amountIn: expected a positive integer string');
   }
 
-  const quotedOutput = parseAmount(route.amountOut);
+  const quotedOutput = parseAmount(route.amountOut ?? route.expectedOutput);
   if (quotedOutput === null || quotedOutput <= 0n) {
     throw new Error('Invalid route amountOut: expected a positive integer string');
   }
 
-  const expectedOutput = parseAmount(route.expectedAmountOut) ?? quotedOutput;
+  const expectedOutput = parseAmount(route.expectedAmountOut ?? route.expectedOutput ?? route.amountOut);
+  if (expectedOutput === null || expectedOutput <= 0n) {
+    throw new Error('Invalid route: expectedOutput must be greater than zero');
+  }
 
   const slippageBps =
     typeof route.slippageBps === 'number' &&
@@ -108,8 +143,11 @@ export function calculateSlippage(route: Route): SlippageEstimate {
 
   // If the route already specifies amountOutMin, honor the stricter (higher) bound.
   const providedMin = parseAmount(route.amountOutMin);
-  const effectiveMinimum =
-    providedMin !== null && providedMin > minimumReceived ? providedMin : minimumReceived;
+  if (providedMin === null || providedMin > quotedOutput) {
+    throw new Error('Invalid route: amountOutMin must be a valid amount within quoted output');
+  }
+  const effectiveMinimum = route.amountOut === undefined && route.slippageBps === undefined
+    ? providedMin : providedMin > minimumReceived ? providedMin : minimumReceived;
 
   const estimatedLossBN = expectedOutput > effectiveMinimum ? expectedOutput - effectiveMinimum : 0n;
 

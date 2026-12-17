@@ -14,6 +14,17 @@ export interface FeeBreakdownProps {
   /** Token symbol, e.g. "USDC" */
   token: string;
   /**
+   * Optional principal (amount being bridged, in token units). When provided,
+   * the breakdown distinguishes principal from fees and derives the minimum
+   * received amount.
+   */
+  principal?: number;
+  /**
+   * Optional explicit minimum received amount (in token units). Takes
+   * precedence over the value derived from principal, fees and slippage.
+   */
+  minReceived?: number;
+  /**
    * Optional: display fees as USD equivalents alongside token amounts.
    * Pass the USD price of 1 token unit to enable this.
    */
@@ -22,6 +33,11 @@ export interface FeeBreakdownProps {
    * Optional slippage tolerance percentage shown as an informational row.
    */
   slippagePercent?: number;
+  /**
+   * Optional quote validity window end (epoch ms). When the quote is expired
+   * the breakdown is flagged so stale estimates are never presented as final.
+   */
+  quoteValidUntil?: number;
   /** Loading state — shows skeleton rows */
   isLoading?: boolean;
   /** Additional className for the outer wrapper */
@@ -41,174 +57,7 @@ export interface FeeBreakdownProps {
   destinationGasFeeNative?: number;
   /** Symbol of the destination chain native token, e.g. "MATIC" */
   destinationNativeToken?: string;
-  /** Principal amount being bridged (in token units) */
-  principal?: number;
-  /** Minimum amount received after fees and slippage (in token units) */
-  minReceived?: number;
 }
-======
-
-<<<<<<< SEARCH
-  const totalFee = bridgeFee + gasFee;
-=======
-  const swapFee = propsSwapFee ?? 0;
-  const relayerFee = propsRelayerFee ?? 0;
-  const totalFee = bridgeFee + gasFee + swapFee + relayerFee;
-======
-
-<<<<<<< SEARCH
-export function TransactionFeeBreakdown({
-  bridgeFee,
-  gasFee,
-  token,
-  tokenPriceUsd,
-  slippagePercent,
-  isLoading = false,
-  className,
-}: FeeBreakdownProps) {
-  const swapFee = propsSwapFee ?? 0;
-  const relayerFee = propsRelayerFee ?? 0;
-  const totalFee = bridgeFee + gasFee + swapFee + relayerFee;
-=======
-export function TransactionFeeBreakdown({
-  bridgeFee,
-  gasFee,
-  token,
-  tokenPriceUsd,
-  slippagePercent,
-  isLoading = false,
-  className,
-  swapFee: propsSwapFee,
-  relayerFee: propsRelayerFee,
-  sourceGasFeeNative,
-  sourceNativeToken,
-  destinationGasFeeNative,
-  destinationNativeToken,
-  principal,
-  minReceived,
-}: FeeBreakdownProps) {
-  const swapFee = propsSwapFee ?? 0;
-  const relayerFee = propsRelayerFee ?? 0;
-  const totalFee = bridgeFee + gasFee + swapFee + relayerFee;
-======
-
-<<<<<<< SEARCH
-            <FeeRow
-              label="Bridge fee"
-              sublabel="Charged by the bridge protocol"
-              amount={bridgeFee}
-              token={token}
-              tokenPriceUsd={tokenPriceUsd}
-            />
-
-            <FeeRow
-              label="Estimated gas"
-              sublabel="Network execution cost"
-              amount={gasFee}
-              token={token}
-              tokenPriceUsd={tokenPriceUsd}
-            />
-=======
-            {principal != null && (
-              <FeeRow
-                label="Principal"
-                sublabel="Amount being bridged"
-                amount={principal}
-                token={token}
-                tokenPriceUsd={tokenPriceUsd}
-              />
-            )}
-
-            <FeeRow
-              label="Bridge fee"
-              sublabel="Charged by the bridge protocol"
-              amount={bridgeFee}
-              token={token}
-              tokenPriceUsd={tokenPriceUsd}
-            />
-
-            {swapFee > 0 && (
-              <FeeRow
-                label="Swap / DEX fee"
-                sublabel="Liquidity provider fee"
-                amount={swapFee}
-                token={token}
-                tokenPriceUsd={tokenPriceUsd}
-              />
-            )}
-
-            {relayerFee > 0 && (
-              <FeeRow
-                label="Relayer fee"
-                sublabel="Destination execution relayer"
-                amount={relayerFee}
-                token={token}
-                tokenPriceUsd={tokenPriceUsd}
-              />
-            )}
-
-            <FeeRow
-              label="Estimated gas"
-              sublabel="Network execution cost"
-              amount={gasFee}
-              token={token}
-              tokenPriceUsd={tokenPriceUsd}
-            />
-
-            {sourceGasFeeNative != null && (
-              <FeeRow
-                label="Source gas"
-                sublabel="Source chain native units"
-                amount={sourceGasFeeNative}
-                token={sourceNativeToken ?? 'native'}
-              />
-            )}
-
-            {destinationGasFeeNative != null && (
-              <FeeRow
-                label="Destination gas"
-                sublabel="Destination chain native units"
-                amount={destinationGasFeeNative}
-                token={destinationNativeToken ?? 'native'}
-              />
-            )}
-======
-
-<<<<<<< SEARCH
-            {/* Total */}
-            <FeeRow
-              label="Total fees"
-              amount={totalFee}
-              token={token}
-              tokenPriceUsd={tokenPriceUsd}
-              highlight
-            />
-=======
-            {/* Total */}
-            <FeeRow
-              label="Total fees"
-              amount={totalFee}
-              token={token}
-              tokenPriceUsd={tokenPriceUsd}
-              highlight
-            />
-
-            {minReceived != null && (
-              <FeeRow
-                label="Minimum received"
-                sublabel="After fees and slippage"
-                amount={minReceived}
-                token={token}
-                tokenPriceUsd={tokenPriceUsd}
-                highlight
-              />
-            )}
-======
-
-<<<<<<< SEARCH
-export default TransactionFeeBreakdown;
-=======
-export default TransactionFeeBreakdown;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -361,12 +210,36 @@ export function TransactionFeeBreakdown({
   bridgeFee,
   gasFee,
   token,
+  principal,
+  minReceived,
   tokenPriceUsd,
   slippagePercent,
+  quoteValidUntil,
   isLoading = false,
   className,
+  swapFee = 0,
+  relayerFee = 0,
+  sourceGasFeeNative,
+  sourceNativeToken,
+  destinationGasFeeNative,
+  destinationNativeToken,
 }: FeeBreakdownProps) {
-  const totalFee = bridgeFee + gasFee;
+  const totalFee = bridgeFee + gasFee + swapFee + relayerFee;
+
+  const isExpired = quoteValidUntil != null && quoteValidUntil <= Date.now();
+
+  // Minimum received: explicit value wins, otherwise derive from principal
+  // minus fees and slippage tolerance. Never negative.
+  const derivedMinReceived =
+    principal != null
+      ? Math.max(
+          0,
+          principal -
+            totalFee -
+            (slippagePercent != null ? (principal * slippagePercent) / 100 : 0),
+        )
+      : undefined;
+  const effectiveMinReceived = minReceived ?? derivedMinReceived;
 
   return (
     <>
@@ -402,6 +275,20 @@ export function TransactionFeeBreakdown({
           Fee Breakdown
         </p>
 
+        {isExpired && (
+          <p
+            role="alert"
+            style={{
+              margin: '0 0 0.75rem',
+              fontSize: '0.75rem',
+              color: 'rgb(251,191,36)',
+            }}
+          >
+            This quote has expired. Refresh to get a current estimate before
+            executing.
+          </p>
+        )}
+
         {isLoading ? (
           <>
             <SkeletonRow />
@@ -410,6 +297,16 @@ export function TransactionFeeBreakdown({
           </>
         ) : (
           <>
+            {principal != null && (
+              <FeeRow
+                label="Principal"
+                sublabel="Amount being bridged"
+                amount={principal}
+                token={token}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
+
             <FeeRow
               label="Bridge fee"
               sublabel="Charged by the bridge protocol"
@@ -418,6 +315,26 @@ export function TransactionFeeBreakdown({
               tokenPriceUsd={tokenPriceUsd}
             />
 
+            {swapFee > 0 && (
+              <FeeRow
+                label="Swap / DEX fee"
+                sublabel="Liquidity provider fee"
+                amount={swapFee}
+                token={token}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
+
+            {relayerFee > 0 && (
+              <FeeRow
+                label="Relayer fee"
+                sublabel="Destination execution relayer"
+                amount={relayerFee}
+                token={token}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
+
             <FeeRow
               label="Estimated gas"
               sublabel="Network execution cost"
@@ -425,6 +342,24 @@ export function TransactionFeeBreakdown({
               token={token}
               tokenPriceUsd={tokenPriceUsd}
             />
+
+            {sourceGasFeeNative != null && (
+              <FeeRow
+                label="Source gas"
+                sublabel="Source chain native units"
+                amount={sourceGasFeeNative}
+                token={sourceNativeToken ?? 'native'}
+              />
+            )}
+
+            {destinationGasFeeNative != null && (
+              <FeeRow
+                label="Destination gas"
+                sublabel="Destination chain native units"
+                amount={destinationGasFeeNative}
+                token={destinationNativeToken ?? 'native'}
+              />
+            )}
 
             {slippagePercent != null && (
               <div
@@ -465,6 +400,16 @@ export function TransactionFeeBreakdown({
               tokenPriceUsd={tokenPriceUsd}
               highlight
             />
+
+            {effectiveMinReceived != null && (
+              <FeeRow
+                label="Minimum received"
+                sublabel="After fees and max slippage"
+                amount={effectiveMinReceived}
+                token={token}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
           </>
         )}
       </div>

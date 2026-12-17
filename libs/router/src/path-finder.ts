@@ -16,6 +16,77 @@
 
 import { GraphEdge, GraphNode, PathResult, RoutingOptions, RoutingStrategy } from "./types";
 
+import { SUPPORTED_CHAIN_ASSETS } from "./cost-calculator";
+
+/**
+ * Supported chain/asset registry used to validate untrusted provider edges.
+ * Keys are chain identifiers; values are the set of supported asset symbols.
+ */
+export type SupportedRegistry = Record<string, readonly string[]>;
+
+/**
+ * Default supported networks for route discovery.
+ */
+export const DEFAULT_SUPPORTED_REGISTRY: SupportedRegistry = {
+  ...SUPPORTED_CHAIN_ASSETS,
+  stellar: ["USDC", "XLM", "EURC"],
+  ethereum: [...SUPPORTED_CHAIN_ASSETS.ethereum, "ETH"],
+  polygon: ["USDC", "USDT", "DAI", "WETH"],
+  solana: ["USDC", "USDT", "SOL"],
+  arbitrum: ["USDC", "USDT", "DAI", "WETH"],
+  optimism: ["USDC", "USDT", "DAI", "WETH"],
+};
+
+/**
+ * Circuit-breaker state for a route provider. A provider that has tripped the
+ * breaker must pass a recovery probe before its edges may be selected again.
+ */
+export interface ProviderCircuitState {
+  /** Whether the breaker is currently open (provider is considered unhealthy). */
+  open: boolean;
+  /** Timestamp (ms) of the last successful recovery probe, if any. */
+  lastProbeAt?: number;
+  /** Timestamp (ms) when the breaker was opened. */
+  openedAt?: number;
+  /** Number of consecutive failures observed. */
+  failures: number;
+}
+
+/**
+ * Sanitized telemetry record for a route decision. Never contains secrets,
+ * credentials, or raw provider payloads.
+ */
+export interface RouteDecisionTelemetry {
+  sourceNodeId: string;
+  targetNodeId: string;
+  strategy: RoutingStrategy;
+  maxHops: number;
+  excludedProviders: string[];
+  preferredProviders: string[];
+  consideredEdges: number;
+  rejectedEdges: number;
+  rejectionReasons: Record<string, number>;
+  selectedProviders: string[];
+  selectedHops: number;
+  outcome: "found" | "not_found" | "bounded_failure";
+  durationMs: number;
+}
+
+/**
+ * Optional hooks for telemetry and provider health. All are best-effort and
+ * must never throw into the routing path.
+ */
+export interface PathFinderHooks {
+  onTelemetry?: (record: RouteDecisionTelemetry) => void;
+  /** Returns true when the provider is healthy enough to be selected. */
+  isProviderHealthy?: (provider: string) => boolean;
+}
+
+/** Maximum number of edges expanded before the search is bounded off. */
+const DEFAULT_MAX_EXPANSIONS = 10_000;
+/** Default validity window for a discovered route (ms). */
+const DEFAULT_ROUTE_VALIDITY_MS = 30_000;
+
 /**
  * Reason codes describing why a candidate edge or path was rejected.
  */
@@ -140,218 +211,20 @@ export function isWellFormedEdge(edge: GraphEdge): boolean {
   }
   return true;
 }
-
 /**
- * Default registry used when none is supplied. Accepts any well-formed
- * asset/chain pair so existing callers keep working, while still rejecting
- * malformed identifiers.
+ * Determine whether an edge is within its validity window. Edges without an
+ * explicit validity window are treated as valid only when they carry a
+ * non-expired `expiresAt` if present.
  */
-function createPermissiveRegistry(): SupportedAssetRegistry {
-  const chains = new Set<string>();
-  const assetsByChain = new Map<string, Set<string>>();
-  return {
-    chains: {
-      has: (chain: string) => {
-        const normalized = normalizeChainId(chain);
-        if (!normalized) {
-          return false;
-        }
-        chains.add(normalized);
-        return true;
-      },
-    } as unknown as ReadonlySet<string>,
-    assetsByChain: {
-      get: (chain: string) => {
-        const normalized = normalizeChainId(chain);
-        let assets = assetsByChain.get(normalized);
-        if (!assets) {
-          assets = new Set<string>();
-          assetsByChain.set(normalized, assets);
-        }
-        return {
-          has: (asset: string) => {
-            const normalizedAsset = asset.trim().toLowerCase();
-            if (!normalizedAsset) {
-              return false;
-            }
-            assets!.add(normalizedAsset);
-            return true;
-          },
-        } as unknown as ReadonlySet<string>;
-      },
-    } as unknown as ReadonlyMap<string, ReadonlySet<string>>,
-  };
-}
-=======
-import { GraphEdge, GraphNode, PathResult, RoutingOptions, RoutingStrategy } from "./types";
-
-/**
- * Reason codes describing why a candidate edge or path was rejected.
- */
-export type RejectionReason =
-  | "unsupported-intermediary-token"
-  | "unsupported-source-token"
-  | "unsupported-destination-token"
-  | "unsupported-chain"
-  | "malformed-edge"
-  | "inactive-edge"
-  | "insufficient-liquidity"
-  | "excluded-provider"
-  | "max-hops-exceeded";
-
-/**
- * Diagnostic record for a rejected edge/path.
- */
-export interface RejectionDiagnostic {
-  reason: RejectionReason;
-  edge?: GraphEdge;
-  nodeId?: string;
-  detail?: string;
-}
-
-/**
- * Registry describing which chains and assets are supported for routing.
- * Provider-supplied metadata is treated as untrusted and normalized before
- * being checked against this registry.
- */
-export interface SupportedAssetRegistry {
-  /** Supported chain identifiers (normalized, lower-case). */
-  chains: ReadonlySet<string>;
-  /** Supported asset identifiers keyed by normalized chain id. */
-  assetsByChain: ReadonlyMap<string, ReadonlySet<string>>;
-}
-
-/**
- * Normalizes a chain identifier (trim + lower-case).
- */
-export function normalizeChainId(chainId: string): string {
-  return chainId.trim().toLowerCase();
-}
-
-/**
- * Normalizes an asset identifier (trim + lower-case). Handles both
- * `SYMBOL:chain` and `chain:SYMBOL` style identifiers by normalizing each
- * segment.
- */
-export function normalizeAssetId(assetId: string): string {
-  return assetId
-    .split(":")
-    .map((part) => part.trim().toLowerCase())
-    .join(":");
-}
-
-/**
- * Splits a node id of the form `ASSET:chain` into its normalized parts.
- * Returns `null` when the node id is malformed.
- */
-export function parseNodeId(nodeId: string): { asset: string; chain: string } | null {
-  if (typeof nodeId !== "string") {
-    return null;
-  }
-  const parts = nodeId.split(":");
-  if (parts.length !== 2) {
-    return null;
-  }
-  const asset = parts[0].trim().toLowerCase();
-  const chain = parts[1].trim().toLowerCase();
-  if (!asset || !chain) {
-    return null;
-  }
-  return { asset, chain };
-}
-
-/**
- * Validates that a node id refers to a supported chain and asset.
- */
-export function isSupportedNode(
-  nodeId: string,
-  registry: SupportedAssetRegistry,
-): { ok: boolean; reason?: RejectionReason } {
-  const parsed = parseNodeId(nodeId);
-  if (!parsed) {
-    return { ok: false, reason: "malformed-edge" };
-  }
-  if (!registry.chains.has(parsed.chain)) {
-    return { ok: false, reason: "unsupported-chain" };
-  }
-  const assets = registry.assetsByChain.get(parsed.chain);
-  if (!assets || !assets.has(parsed.asset)) {
-    return { ok: false, reason: "unsupported-chain" };
-  }
-  return { ok: true };
-}
-
-/**
- * Validates that an edge is structurally well-formed. Provider data is
- * untrusted, so missing or invalid fields cause the edge to be skipped.
- */
-export function isWellFormedEdge(edge: GraphEdge): boolean {
-  if (!edge || typeof edge !== "object") {
-    return false;
-  }
-  if (typeof edge.sourceNode !== "string" || typeof edge.targetNode !== "string") {
-    return false;
-  }
-  if (typeof edge.provider !== "string" || edge.provider.trim() === "") {
-    return false;
-  }
-  if (typeof edge.fee !== "number" || !Number.isFinite(edge.fee) || edge.fee < 0) {
-    return false;
-  }
-  if (typeof edge.latencyMs !== "number" || !Number.isFinite(edge.latencyMs) || edge.latencyMs < 0) {
-    return false;
-  }
-  if (typeof edge.liquidity !== "number" || !Number.isFinite(edge.liquidity)) {
-    return false;
-  }
-  if (typeof edge.isActive !== "boolean") {
-    return false;
+function isEdgeWithinValidity(edge: GraphEdge, now: number): boolean {
+  const anyEdge = edge as GraphEdge & { expiresAt?: number; validUntil?: number };
+  const expiresAt = anyEdge.expiresAt ?? anyEdge.validUntil;
+  if (typeof expiresAt === "number") {
+    if (!Number.isFinite(expiresAt)) return false;
+    if (expiresAt <= now) return false;
   }
   return true;
 }
-
-/**
- * Default registry used when none is supplied. Accepts any well-formed
- * asset/chain pair so existing callers keep working, while still rejecting
- * malformed identifiers.
- */
-function createPermissiveRegistry(): SupportedAssetRegistry {
-  const chains = new Set<string>();
-  const assetsByChain = new Map<string, Set<string>>();
-  return {
-    chains: {
-      has: (chain: string) => {
-        const normalized = normalizeChainId(chain);
-        if (!normalized) {
-          return false;
-        }
-        chains.add(normalized);
-        return true;
-      },
-    } as unknown as ReadonlySet<string>,
-    assetsByChain: {
-      get: (chain: string) => {
-        const normalized = normalizeChainId(chain);
-        let assets = assetsByChain.get(normalized);
-        if (!assets) {
-          assets = new Set<string>();
-          assetsByChain.set(normalized, assets);
-        }
-        return {
-          has: (asset: string) => {
-            const normalizedAsset = asset.trim().toLowerCase();
-            if (!normalizedAsset) {
-              return false;
-            }
-            assets!.add(normalizedAsset);
-            return true;
-          },
-        } as unknown as ReadonlySet<string>;
-      },
-    } as unknown as ReadonlyMap<string, ReadonlySet<string>>,
-  };
-}
-
 /**
  * Priority queue entry for Dijkstra's algorithm.
  */
@@ -387,12 +260,81 @@ function edgeWeight(edge: GraphEdge, strategy: RoutingStrategy, options: Routing
  */
 export class PathFinder {
   private readonly edges: Map<string, GraphEdge[]> = new Map();
-  private readonly registry: SupportedAssetRegistry;
   private readonly diagnostics: RejectionDiagnostic[] = [];
+  private readonly registry: SupportedAssetRegistry;
+  private readonly hooks: PathFinderHooks;
+  private readonly circuits: Map<string, ProviderCircuitState> = new Map();
+  private readonly maxExpansions: number;
 
-  constructor(registry?: SupportedAssetRegistry) {
-    this.registry = registry ?? createPermissiveRegistry();
+  constructor(options: SupportedAssetRegistry | {
+    registry?: SupportedRegistry;
+    hooks?: PathFinderHooks;
+    maxExpansions?: number;
+  } = {}) {
+    if ("assetsByChain" in options) {
+      this.registry = options;
+      this.hooks = {};
+      this.maxExpansions = DEFAULT_MAX_EXPANSIONS;
+      return;
+    }
+    const assetsByChain = new Map(
+      Object.entries(options.registry ?? DEFAULT_SUPPORTED_REGISTRY).map(
+        ([chain, assets]) => [normalizeChainId(chain), new Set(assets.map(normalizeAssetId))] as const,
+      ),
+    );
+    this.registry = { chains: new Set(assetsByChain.keys()), assetsByChain };
+    this.hooks = options.hooks ?? {};
+    this.maxExpansions = options.maxExpansions ?? DEFAULT_MAX_EXPANSIONS;
   }
+
+  /**
+   * Record a provider failure. After `threshold` consecutive failures the
+   * circuit breaker opens and the provider's edges are excluded until a
+   * recovery probe succeeds.
+   */
+  recordProviderFailure(provider: string, threshold: number = 3): void {
+    const state = this.circuits.get(provider) ?? { open: false, failures: 0 };
+    state.failures += 1;
+    if (state.failures >= threshold) {
+      state.open = true;
+      state.openedAt = Date.now();
+    }
+    this.circuits.set(provider, state);
+  }
+
+  /**
+   * Record a successful recovery probe for a provider, closing its breaker.
+   */
+  recordRecoveryProbe(provider: string, success: boolean): void {
+    const state = this.circuits.get(provider) ?? { open: false, failures: 0 };
+    if (success) {
+      state.open = false;
+      state.failures = 0;
+      state.lastProbeAt = Date.now();
+    } else {
+      state.open = true;
+      state.openedAt = Date.now();
+    }
+    this.circuits.set(provider, state);
+  }
+
+  /**
+   * Returns true when a provider may be selected. A provider with an open
+   * breaker is never selectable until a recovery probe has passed.
+   */
+  isProviderSelectable(provider: string): boolean {
+    const state = this.circuits.get(provider);
+    if (state?.open) return false;
+    if (this.hooks.isProviderHealthy) {
+      try {
+        return this.hooks.isProviderHealthy(provider) === true;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
 
   /**
    * Returns the rejection diagnostics collected during the most recent
@@ -496,9 +438,32 @@ export class PathFinder {
     options: RoutingOptions = { strategy: "cheapest" },
     maxResults: number = 5,
   ): PathResult[] {
+    const startedAt = Date.now();
+    const now = startedAt;
     this.clearDiagnostics();
     const results: PathResult[] = [];
     const maxHops = options.maxHops ?? 5;
+
+    const telemetry: RouteDecisionTelemetry = {
+      sourceNodeId,
+      targetNodeId,
+      strategy: options.strategy,
+      maxHops,
+      excludedProviders: [...(options.excludeProviders ?? [])],
+      preferredProviders: [...(options.preferProviders ?? [])],
+      consideredEdges: 0,
+      rejectedEdges: 0,
+      rejectionReasons: {},
+      selectedProviders: [],
+      selectedHops: 0,
+      outcome: "not_found",
+      durationMs: 0,
+    };
+
+    const reject = (reason: string): void => {
+      telemetry.rejectedEdges += 1;
+      telemetry.rejectionReasons[reason] = (telemetry.rejectionReasons[reason] ?? 0) + 1;
+    };
 
     // Validate the requested endpoints against the registry before routing.
     const sourceCheck = isSupportedNode(sourceNodeId, this.registry);
@@ -508,6 +473,9 @@ export class PathFinder {
         nodeId: sourceNodeId,
         detail: "Requested source node is not supported by the registry",
       });
+      telemetry.outcome = "bounded_failure";
+      telemetry.durationMs = Date.now() - startedAt;
+      this.emitTelemetry(telemetry);
       return results;
     }
     const targetCheck = isSupportedNode(targetNodeId, this.registry);
@@ -517,22 +485,29 @@ export class PathFinder {
         nodeId: targetNodeId,
         detail: "Requested destination node is not supported by the registry",
       });
+      telemetry.outcome = "bounded_failure";
+      telemetry.durationMs = Date.now() - startedAt;
+      this.emitTelemetry(telemetry);
       return results;
     }
 
     // Dijkstra's algorithm
     const distances: Map<string, number> = new Map();
-    const previousEdges: Map<string, GraphEdge> = new Map();
-    const unvisited: Set<string> = new Set();
     const hops: Map<string, number> = new Map();
 
     distances.set(sourceNodeId, 0);
     hops.set(sourceNodeId, 0);
-    unvisited.add(sourceNodeId);
 
     const pq: DistantNode[] = [{ nodeId: sourceNodeId, distance: 0, path: [], visited: new Set() }];
+    let expansions = 0;
 
     while (pq.length > 0) {
+      if (expansions >= this.maxExpansions) {
+        telemetry.outcome = "bounded_failure";
+        break;
+      }
+      expansions += 1;
+
       // Extract min (simple linear scan — swap for binary heap for large graphs)
       let minIdx = 0;
       for (let i = 1; i < pq.length; i++) {
@@ -548,7 +523,7 @@ export class PathFinder {
         if (!this.isPathValid(path, targetNodeId)) {
           continue;
         }
-        const result = this.buildPathResult(path);
+        const result = this.buildPathResult(path, now);
         results.push(result);
         if (results.length >= maxResults) {
           break;
@@ -564,27 +539,43 @@ export class PathFinder {
       const neighbors = this.edges.get(current.nodeId) ?? [];
 
       for (const edge of neighbors) {
+        telemetry.consideredEdges += 1;
+
         if (!isWellFormedEdge(edge)) {
           this.recordRejection({ reason: "malformed-edge", edge, detail: "Edge failed structural validation" });
           continue;
         }
         if (current.visited.has(edge.targetNode)) {
+          reject("cycle");
           continue;
         }
         if (options.excludeProviders?.includes(edge.provider)) {
+          reject("excluded_provider");
           this.recordRejection({ reason: "excluded-provider", edge, detail: "Provider excluded by routing options" });
           continue;
         }
         if (!edge.isActive) {
+          reject("inactive");
           this.recordRejection({ reason: "inactive-edge", edge, detail: "Edge is inactive" });
           continue;
         }
         if (edge.liquidity <= 0) {
+          reject("low_liquidity");
           this.recordRejection({ reason: "insufficient-liquidity", edge, detail: "Edge has no available liquidity" });
           continue;
         }
         if ((hops.get(current.nodeId) ?? 0) >= maxHops) {
+          reject("max_hops");
           this.recordRejection({ reason: "max-hops-exceeded", edge, detail: "Maximum hop count exceeded" });
+          continue;
+        }
+
+        if (!isEdgeWithinValidity(edge, now)) {
+          reject("expired");
+          continue;
+        }
+        if (!this.isProviderSelectable(edge.provider)) {
+          reject("provider_unhealthy");
           continue;
         }
 
@@ -592,6 +583,7 @@ export class PathFinder {
         // Any unsupported intermediary token causes the hop to be dropped.
         const hopSourceCheck = isSupportedNode(edge.sourceNode, this.registry);
         if (!hopSourceCheck.ok) {
+          reject("unsupported_asset");
           this.recordRejection({
             reason: hopSourceCheck.reason ?? "unsupported-source-token",
             edge,
@@ -602,6 +594,7 @@ export class PathFinder {
         }
         const hopTargetCheck = isSupportedNode(edge.targetNode, this.registry);
         if (!hopTargetCheck.ok) {
+          reject("unsupported_asset");
           const isIntermediary = edge.targetNode !== targetNodeId;
           this.recordRejection({
             reason: isIntermediary
@@ -617,11 +610,14 @@ export class PathFinder {
         }
 
         const weight = edgeWeight(edge, options.strategy, options);
+        if (!Number.isFinite(weight) || weight < 0) {
+          reject("malformed_weight");
+          continue;
+        }
         const newDistance = current.distance + weight;
 
         if (!distances.has(edge.targetNode) || newDistance < distances.get(edge.targetNode)!) {
           distances.set(edge.targetNode, newDistance);
-          previousEdges.set(edge.targetNode, edge);
           hops.set(edge.targetNode, (hops.get(current.nodeId) ?? 0) + 1);
           pq.push({
             nodeId: edge.targetNode,
@@ -632,6 +628,14 @@ export class PathFinder {
         }
       }
     }
+
+    if (results.length > 0) {
+      telemetry.outcome = "found";
+      telemetry.selectedProviders = results[0].providers;
+      telemetry.selectedHops = results[0].totalHops;
+    }
+    telemetry.durationMs = Date.now() - startedAt;
+    this.emitTelemetry(telemetry);
 
     return results;
   }
@@ -677,12 +681,42 @@ export class PathFinder {
   }
 
   /**
-   * Convert a path of edges into a PathResult.
+   * Emit sanitized telemetry without letting hook failures affect routing.
    */
-  private buildPathResult(path: GraphEdge[]): PathResult {
+  private emitTelemetry(record: RouteDecisionTelemetry): void {
+    if (!this.hooks.onTelemetry) return;
+    try {
+      this.hooks.onTelemetry(record);
+    } catch {
+      // Telemetry must never break routing.
+    }
+  }
+
+  /**
+   * Convert a path of edges into a PathResult, attaching route identity and a
+   * bounded validity window.
+   */
+  private buildPathResult(path: GraphEdge[], now: number = Date.now()): PathResult {
     const totalFee = path.reduce((sum, e) => sum + e.fee, 0);
     const totalLatencyMs = path.reduce((sum, e) => sum + e.latencyMs, 0);
     const providers = [...new Set(path.map((e) => e.provider))];
+
+    // Route identity is derived from the ordered provider/edge sequence so it
+    // is stable for identical routes and distinct across alternatives.
+    const routeId = path
+      .map((e) => `${e.provider}:${e.sourceNode}->${e.targetNode}`)
+      .join("|");
+
+    // Validity window is bounded by the earliest edge expiry, if any, and
+    // capped at the default window.
+    let validUntil = now + DEFAULT_ROUTE_VALIDITY_MS;
+    for (const edge of path) {
+      const anyEdge = edge as GraphEdge & { expiresAt?: number; validUntil?: number };
+      const expiresAt = anyEdge.expiresAt ?? anyEdge.validUntil;
+      if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) {
+        validUntil = Math.min(validUntil, expiresAt);
+      }
+    }
 
     return {
       path,
@@ -691,6 +725,9 @@ export class PathFinder {
       totalHops: path.length,
       providers,
       score: totalFee + totalLatencyMs / 60000,
-    };
+      routeId,
+      validFrom: now,
+      validUntil,
+    } as PathResult;
   }
 }

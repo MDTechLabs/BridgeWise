@@ -18,11 +18,18 @@ export type {
   RoutingStrategy,
   RouteIdentity,
   FeeBreakdown,
-  GasEstimate,
-  PriceImpactPolicy,
+  RoutePathIdentity,
+  GasEstimates,
+  RouteQuote,
+  EstimateBreakdown,
   RouteRejectionReason,
   RouteDecisionTelemetry,
 } from "./types";
+
+export type { GasEstimate, RouteCostOptions, RouteEstimate } from "./cost-calculator";
+export { isQuoteExpired, DEFAULT_MAX_PRICE_IMPACT_BPS } from "./cost-calculator";
+export { isQuoteValid, isRegistryValid, isQuoteUsable } from "./types";
+export type { SupportedAssetRegistry, RejectionDiagnostic, PathFinderHooks } from "./path-finder";
 
 export { parseCorpusFile, assertCorpusConsistent, CorpusValidationError, CORPUS_LIMITS } from "./regression/corpus-validator";
 export { runConformanceSuite, formatConformanceReport, BUILT_IN_CASES } from "./conformance/runner";
