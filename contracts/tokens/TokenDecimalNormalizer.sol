@@ -379,6 +379,19 @@ contract TokenDecimalNormalizer {
         }
     }
 
+    /// @notice Rescale `amount`, rounding any residual up. Use for what a payer
+    ///         must lock or send, so dust never falls on the bridge.
+    /// @dev    Amounts the bridge pays out or mints use `normalizeDown`.
+    function normalizeUp(
+        uint256 amount,
+        uint8 srcDecimals,
+        uint8 dstDecimals
+    ) external pure returns (uint256 normalized) {
+        (uint256 floored, uint256 truncated) = normalizeDown(amount, srcDecimals, dstDecimals);
+        if (truncated == 0) return floored;
+        return _capped(floored + 1, amount, srcDecimals, dstDecimals);
+    }
+
     /// @notice Validate that `amount` has no sub-unit precision relative to
     ///         `dstDecimals` — i.e., the amount is exactly representable at
     ///         destination scale without any residual.

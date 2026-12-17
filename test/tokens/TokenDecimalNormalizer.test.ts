@@ -383,6 +383,36 @@ describe("TokenDecimalNormalizer", () => {
   });
 
   // -------------------------------------------------------------------------
+  // Rounding direction
+  // -------------------------------------------------------------------------
+  describe("rounding direction", () => {
+    it("rounds payouts down and amounts owed up", async () => {
+      const { normalizer } = await deploy();
+
+      for (const [amount, down, up] of [
+        [0n, 0n, 0n],
+        [1n, 0n, 1n],
+        [10n, 1n, 1n],
+        [11n, 1n, 2n],
+      ]) {
+        const [floored] = await normalizer.normalizeDown(amount, 7, 6);
+        expect(floored).to.equal(down);
+        expect(await normalizer.normalizeUp(amount, 7, 6)).to.equal(up);
+      }
+    });
+
+    it("rejects a rounded-up result above uint128", async () => {
+      const { normalizer } = await deploy();
+      const max = 2n ** 128n - 1n;
+
+      await expect(normalizer.normalizeUp(max * 10n + 1n, 7, 6)).to.be.revertedWithCustomError(
+        normalizer,
+        "ScaleOverflow"
+      );
+    });
+  });
+
+  // -------------------------------------------------------------------------
   // transferOwnership
   // -------------------------------------------------------------------------
   describe("transferOwnership", () => {

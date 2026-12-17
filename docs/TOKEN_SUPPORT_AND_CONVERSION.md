@@ -41,3 +41,14 @@ pnpm exec hardhat --config scripts/hardhat.token-adapter.config.ts test test/tok
 ## Overflow bounds
 
 Every converted amount must fit in `uint128`. This applies to scale-up, scale-down and routes where both sides use the same decimals; anything larger reverts with `ScaleOverflow`. Decimals above 38 revert with `InvalidDecimals`.
+
+## Rounding direction
+
+| Conversion | Rounding | Used for |
+| --- | --- | --- |
+| `normalize` | none, reverts on residual | exact transfers |
+| `normalizeForRoute` | none, reverts on residual | routed transfers |
+| `normalizeDown` | down | amounts the bridge pays out or mints |
+| `normalizeUp` | up | amounts a payer must lock or send |
+
+Rounding always favours the bridge, so repeated conversions cannot create supply. This covers the decimal conversions in `TokenDecimalNormalizer`; oracle price scaling and fee maths are outside it.
