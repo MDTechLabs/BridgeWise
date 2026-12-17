@@ -6,6 +6,8 @@ import {BitmaskVerifierYul} from "../crypto/BitmaskVerifierYul.sol";
 
 contract GasEscrow {
     uint256 public immutable overhead;
+    /// @notice The only account that may reserve the escrow's balance for a refund.
+    address public immutable operator;
 
     /// @notice Total native balance held by this contract (available + reserved).
     uint256 public totalBalance;
@@ -30,6 +32,7 @@ contract GasEscrow {
 
     constructor(uint256 _overhead) {
         overhead = _overhead;
+        operator = msg.sender;
     }
 
     receive() external payable {
@@ -44,6 +47,7 @@ contract GasEscrow {
 
     /// @notice Reserve a refund obligation for a refund address. Caller must have funded the escrow.
     function reserveRefund(address refundAddress, uint256 amount, uint256 expiresAt) external {
+        require(msg.sender == operator, "GasEscrow: not operator");
         require(refundAddress != address(0), "GasEscrow: zero refund address");
         require(amount > 0, "GasEscrow: zero amount");
         require(expiresAt > block.timestamp, "GasEscrow: invalid expiry");

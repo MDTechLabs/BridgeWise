@@ -110,6 +110,8 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
         uint256 amount
     ) external onlyOwner {
         if (escrows[messageId].amount > 0) revert AlreadyEscrowed(messageId);
+        // Only the recipient can claim, so a zero recipient would lock the funds.
+        if (recipient == address(0)) revert ZeroAddress();
 
         IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
 
@@ -133,6 +135,7 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
         EscrowEntry storage entry = escrows[messageId];
         if (entry.amount == 0) revert NothingToClaim(messageId);
         if (entry.claimed) revert NothingToClaim(messageId);
+        if (msg.sender != entry.recipient) revert NotRecipient();
 
         entry.claimed = true;
         uint256 amount = entry.amount;
