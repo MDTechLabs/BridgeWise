@@ -34,6 +34,119 @@ export interface CrossChainMessage {
   status: MessageStatus;
   retryCount: number;
   lastError?: string;
+  /**
+   * Route identity the message was quoted against. When present the executor
+   * revalidates the route (chain IDs, contract targets, validity window) before
+   * broadcasting so a message can never be delivered along a route that has
+   * since expired or changed.
+   */
+  route?: RouteIdentity;
+  /** End-to-end fee breakdown captured at quote time, for revalidation and reporting. */
+  fees?: RouteFeeBreakdown;
+  /** Gas cost estimates in source and destination native units. */
+  gasEstimates?: RouteGasEstimates;
+  /** Quote validity window; execution is rejected once `expiresAt` has passed. */
+  quoteValidity?: QuoteValidityWindow;
+  /** Price-impact policy the quote was accepted under. */
+  priceImpactPolicy?: PriceImpactPolicy;
+}
+
+/** Stable identity of a route: the chains, assets and contract targets it traverses. */
+export interface RouteIdentity {
+  /** Provider-assigned route identifier, when the provider exposes one. */
+  routeId?: string;
+  sourceChainId: string;
+  destinationChainId: string;
+  /** Source-chain asset address (or native sentinel) the principal is taken from. */
+  sourceAsset: string;
+  /** Destination-chain asset address (or native sentinel) the principal is delivered as. */
+  destinationAsset: string;
+  /** Ordered contract targets the route executes against, per chain. */
+  targets: RouteTarget[];
+}
+
+export interface RouteTarget {
+  chainId: string;
+  /** Contract address the route calls on `chainId`. */
+  address: string;
+  /** Role of the target in the route, e.g. `bridge`, `relayer`, `token`. */
+  role: string;
+}
+
+/** Units of a fee component: the chain whose native currency it is denominated in. */
+export interface FeeComponent {
+  /** Human-readable component name, e.g. `bridge-fee`, `protocol-fee`, `liquidity-fee`. */
+  name: string;
+  /** Amount in the smallest unit of `chainId`'s native currency, as a decimal string. */
+  amount: string;
+  /** Chain whose native currency the amount is denominated in. */
+  chainId: string;
+  /** Asset the fee is charged in, when it is not the chain's native currency. */
+  asset?: string;
+}
+
+/**
+ * End-to-end fee breakdown for a route. `principal` is the amount the user
+ * sends; `fees` are every non-gas cost across all route components; `gas` is
+ * the gas cost; `minimumReceived` is the worst-case amount delivered after
+ * slippage. All amounts are decimal strings in the smallest unit of the asset
+ * or native currency named alongside them.
+ */
+export interface RouteFeeBreakdown {
+  /** Principal amount sent by the user, in source asset smallest units. */
+  principal: string;
+  /** Source-chain asset the principal is denominated in. */
+  principalAsset: string;
+  /** Every non-gas fee component across the route. */
+  fees: FeeComponent[];
+  /** Total of `fees` expressed in the source chain's native currency, when convertible. */
+  totalFeesSourceNative?: string;
+  /** Total of `fees` expressed in the destination chain's native currency, when convertible. */
+  totalFeesDestinationNative?: string;
+  /** Gas cost estimates in source and destination native units. */
+  gas: RouteGasEstimates;
+  /** Worst-case amount received at the destination after slippage, in destination asset smallest units. */
+  minimumReceived: string;
+  /** Destination-chain asset `minimumReceived` is denominated in. */
+  minimumReceivedAsset: string;
+  /** Slippage tolerance applied to the quote, in basis points. */
+  slippageBps: number;
+}
+
+/** Gas cost estimates expressed in the native currency of each chain the route touches. */
+export interface RouteGasEstimates {
+  /** Gas cost on the source chain, in source native currency smallest units. */
+  sourceNative: string;
+  /** Gas cost on the destination chain, in destination native currency smallest units. */
+  destinationNative: string;
+  /** Source chain the `sourceNative` estimate is denominated in. */
+  sourceChainId: string;
+  /** Destination chain the `destinationNative` estimate is denominated in. */
+  destinationChainId: string;
+  /** Estimated gas units on the source chain, when known. */
+  sourceGasUnits?: string;
+  /** Estimated gas units on the destination chain, when known. */
+  destinationGasUnits?: string;
+}
+
+/** Time window during which a quote remains valid for execution. */
+export interface QuoteValidityWindow {
+  /** Wall-clock time the quote was produced. */
+  quotedAt: number;
+  /** Wall-clock time after which the quote must not be executed. */
+  expiresAt: number;
+  /** Block number on the source chain the quote was computed against, when known. */
+  sourceBlockNumber?: number;
+}
+
+/** Policy bounding acceptable price impact for a route. */
+export interface PriceImpactPolicy {
+  /** Maximum acceptable price impact, in basis points. */
+  maxPriceImpactBps: number;
+  /** Price impact measured for the quote, in basis points. */
+  observedPriceImpactBps?: number;
+  /** Whether the quote exceeded the policy and was rejected. */
+  exceeded?: boolean;
 }
 
 export type MessageStatus =
@@ -112,6 +225,30 @@ export interface ExecutionResult {
   gasUsed?: string;
   error?: string;
   timestamp: number;
+  /** Route identity the execution was performed against, when known. */
+  route?: RouteIdentity;
+  /** Fee breakdown reported for the execution, when known. */
+  fees?: RouteFeeBreakdown;
+  /** Gas cost estimates in source and destination native units, when known. */
+  gasEstimates?: RouteGasEstimates;
+  /** Outcome of revalidating the route preconditions before broadcast. */
+  preflight?: ExecutionPreflightResult;
+}
+
+/** Outcome of revalidating route preconditions immediately before execution. */
+export interface ExecutionPreflightResult {
+  /** Whether every precondition passed and execution was allowed to proceed. */
+  passed: boolean;
+  /** Chain ID observed at execution time, when checked. */
+  observedChainId?: string;
+  /** Whether the quote validity window was still open at execution time. */
+  quoteValid?: boolean;
+  /** Whether balances and allowances covered the route's requirements. */
+  balancesSufficient?: boolean;
+  /** Whether every route target matched the expected contract address. */
+  targetsVerified?: boolean;
+  /** Human-readable reasons for any failed precondition. */
+  failures?: string[];
 }
 
 export interface GasRepriceConfig {

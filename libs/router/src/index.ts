@@ -16,33 +16,20 @@ export type {
   PathResult,
   RoutingOptions,
   RoutingStrategy,
+  RouteIdentity,
+  FeeBreakdown,
+  RoutePathIdentity,
+  GasEstimates,
+  RouteQuote,
+  EstimateBreakdown,
+  RouteRejectionReason,
+  RouteDecisionTelemetry,
 } from "./types";
 
-export {
-  ROUTE_IDENTITY_VERSION,
-  DEFAULT_QUOTE_VALIDITY_WINDOW_MS,
-  MAX_QUOTE_VALIDITY_WINDOW_MS,
-  createRouteIdentity,
-  serializeRouteIdentity,
-  routeIdentitiesEqual,
-  createQuoteValidityWindow,
-  isQuoteExpired,
-  remainingValidityMs,
-  assertQuoteValid,
-  createEstimateBreakdown,
-  totalEstimateCost,
-  minimumReceivedAmount,
-  QuoteValidityError,
-} from "./quote-validity";
-export type {
-  RouteIdentity,
-  RouteIdentityInput,
-  QuoteValidityWindow,
-  QuoteValidityWindowInput,
-  EstimateBreakdown,
-  EstimateBreakdownInput,
-  QuoteValidityErrorCode,
-} from "./quote-validity";
+export type { GasEstimate, RouteCostOptions, RouteEstimate } from "./cost-calculator";
+export { isQuoteExpired, DEFAULT_MAX_PRICE_IMPACT_BPS } from "./cost-calculator";
+export { isQuoteValid, isRegistryValid, isQuoteUsable } from "./types";
+export type { SupportedAssetRegistry, RejectionDiagnostic, PathFinderHooks } from "./path-finder";
 
 export { parseCorpusFile, assertCorpusConsistent, CorpusValidationError, CORPUS_LIMITS } from "./regression/corpus-validator";
 export { runConformanceSuite, formatConformanceReport, BUILT_IN_CASES } from "./conformance/runner";

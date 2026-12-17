@@ -7,6 +7,14 @@ export interface Route {
   amountOutMin: string; // minimum output amount
   expectedOutput?: string; // quote-provided expected output amount (in wei or smallest unit)
   validUntil?: number; // unix timestamp (ms) after which the quote is stale
+  /** Quoted output amount from the provider (in wei or smallest unit). */
+  amountOut?: string;
+  /** Expected output at the reference/spot price (in wei or smallest unit). */
+  expectedAmountOut?: string;
+  /** Available liquidity of the route's pool(s) in output token units. */
+  liquidity?: string;
+  /** Slippage tolerance in basis points (e.g., 50 = 0.5%). */
+  slippageBps?: number;
   // other route details...
 }
 
@@ -14,22 +22,67 @@ export interface SlippageEstimate {
   slippagePercentage: number; // slippage as a percentage (e.g., 0.5 for 0.5%)
   estimatedLoss: string; // estimated loss in output token amount (in wei or smallest unit)
   expectedOutput: string; // expected output amount without slippage
+  quotedOutput: string; // quoted output amount from the provider
   minimumReceived: string; // minimum output amount the user will accept
+  priceImpactPercentage: number; // price impact as a percentage (e.g., 1.25 for 1.25%)
 }
 
-const UINT_STRING_PATTERN = /^\d+$/;
+export interface PriceImpactPolicy {
+  /** Maximum allowed price impact in basis points (e.g., 100 = 1%). */
+  maxPriceImpactBps: number;
+}
 
-function parseUint(value: string, fieldName: string): bigint {
-  if (typeof value !== 'string' || !UINT_STRING_PATTERN.test(value)) {
-    throw new Error(`Invalid ${fieldName}: expected a non-negative integer string`);
+export interface PriceImpactCheckResult {
+  allowed: boolean;
+  priceImpactPercentage: number;
+  maxPriceImpactPercentage: number;
+  reason?: string;
+}
+
+const BPS_DENOMINATOR = 10_000n;
+const DEFAULT_SLIPPAGE_BPS = 50; // 0.5%
+
+/**
+ * Safely parse a non-negative integer amount string (wei or smallest unit).
+ * Returns null for missing, malformed, negative or non-integer values.
+ */
+export function parseAmount(value: string | undefined | null): bigint | null {
+  if (typeof value !== 'string') {
+    return null;
   }
-  return BigInt(value);
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  try {
+    return BigInt(trimmed);
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Calculate slippage for a given route using quote-provided expected output.
- * Rejects malformed or expired route data rather than falling back to a
- * placeholder price assumption.
+ * Compute price impact (in bps) from the expected output at the reference price
+ * and the quoted output. Returns null when inputs are invalid or expected output is zero.
+ */
+export function calculatePriceImpactBps(
+  expectedOutput: bigint,
+  quotedOutput: bigint,
+): bigint | null {
+  if (expectedOutput <= 0n || quotedOutput < 0n) {
+    return null;
+  }
+  if (quotedOutput >= expectedOutput) {
+    return 0n;
+  }
+  const impact = ((expectedOutput - quotedOutput) * BPS_DENOMINATOR) / expectedOutput;
+  return impact;
+}
+
+/**
+ * Calculate slippage and price impact for a given route using validated quote data.
+ * Throws when required quote data is missing or malformed so callers never act on
+ * placeholder estimates.
  */
 export function calculateSlippage(route: Route, now: number = Date.now()): SlippageEstimate {
   if (!route || typeof route !== 'object') {
@@ -62,40 +115,116 @@ export function calculateSlippage(route: Route, now: number = Date.now()): Slipp
       throw new Error('Expired route: quote validity window has elapsed');
     }
   }
-
-  const amountIn = parseUint(route.amountIn, 'amountIn');
-  const amountOutMin = parseUint(route.amountOutMin, 'amountOutMin');
-
-  if (amountIn <= 0n) {
-    throw new Error('Invalid route: amountIn must be greater than zero');
+  const amountIn = parseAmount(route.amountIn);
+  if (amountIn === null || amountIn <= 0n) {
+    throw new Error('Invalid route amountIn: expected a positive integer string');
   }
 
-  if (route.expectedOutput === undefined) {
-    throw new Error('Invalid route: expectedOutput is required from the quote');
+  const quotedOutput = parseAmount(route.amountOut ?? route.expectedOutput);
+  if (quotedOutput === null || quotedOutput <= 0n) {
+    throw new Error('Invalid route amountOut: expected a positive integer string');
   }
-  const expectedOutput = parseUint(route.expectedOutput, 'expectedOutput');
 
-  if (expectedOutput <= 0n) {
+  const expectedOutput = parseAmount(route.expectedAmountOut ?? route.expectedOutput ?? route.amountOut);
+  if (expectedOutput === null || expectedOutput <= 0n) {
     throw new Error('Invalid route: expectedOutput must be greater than zero');
   }
 
-  if (amountOutMin > expectedOutput) {
-    throw new Error('Invalid route: amountOutMin cannot exceed expectedOutput');
+  const slippageBps =
+    typeof route.slippageBps === 'number' &&
+    Number.isInteger(route.slippageBps) &&
+    route.slippageBps >= 0 &&
+    route.slippageBps <= Number(BPS_DENOMINATOR)
+      ? BigInt(route.slippageBps)
+      : BigInt(DEFAULT_SLIPPAGE_BPS);
+
+  // Minimum received derived from quoted output and slippage tolerance.
+  const minimumReceived = (quotedOutput * (BPS_DENOMINATOR - slippageBps)) / BPS_DENOMINATOR;
+
+  // If the route already specifies amountOutMin, honor the stricter (higher) bound.
+  const providedMin = parseAmount(route.amountOutMin);
+  if (providedMin === null || providedMin > quotedOutput) {
+    throw new Error('Invalid route: amountOutMin must be a valid amount within quoted output');
   }
+  const effectiveMinimum = route.amountOut === undefined && route.slippageBps === undefined
+    ? providedMin : providedMin > minimumReceived ? providedMin : minimumReceived;
 
-  // Slippage percentage = ((expectedOutput - amountOutMin) / expectedOutput) * 100
-  const slippageBN = ((expectedOutput - amountOutMin) * 100n) / expectedOutput;
-  const slippagePercentage = Number(slippageBN) / 100; // Convert to decimal percentage (e.g., 0.5 for 0.5%)
+  const estimatedLossBN = expectedOutput > effectiveMinimum ? expectedOutput - effectiveMinimum : 0n;
 
-  // Estimated loss in output token amount
-  const estimatedLossBN = expectedOutput - amountOutMin;
-  const estimatedLoss = estimatedLossBN.toString();
+  const priceImpactBps = calculatePriceImpactBps(expectedOutput, quotedOutput) ?? 0n;
+  const priceImpactPercentage = Number(priceImpactBps) / 100;
+
+  // Slippage percentage relative to expected output.
+  const slippagePercentage =
+    expectedOutput > 0n
+      ? Number((estimatedLossBN * BPS_DENOMINATOR) / expectedOutput) / 100
+      : 0;
 
   return {
     slippagePercentage,
-    estimatedLoss,
+    estimatedLoss: estimatedLossBN.toString(),
     expectedOutput: expectedOutput.toString(),
-    minimumReceived: amountOutMin.toString(),
+    quotedOutput: quotedOutput.toString(),
+    minimumReceived: effectiveMinimum.toString(),
+    priceImpactPercentage,
+  };
+}
+
+/**
+ * Check a route's price impact against a maximum price-impact policy.
+ * Returns a structured result instead of throwing so callers can surface reasons.
+ */
+export function checkPriceImpactPolicy(
+  route: Route,
+  policy: PriceImpactPolicy,
+): PriceImpactCheckResult {
+  if (
+    !policy ||
+    typeof policy.maxPriceImpactBps !== 'number' ||
+    !Number.isInteger(policy.maxPriceImpactBps) ||
+    policy.maxPriceImpactBps < 0
+  ) {
+    return {
+      allowed: false,
+      priceImpactPercentage: 0,
+      maxPriceImpactPercentage: 0,
+      reason: 'Invalid price impact policy',
+    };
+  }
+
+  const maxPriceImpactPercentage = policy.maxPriceImpactBps / 100;
+
+  const quotedOutput = parseAmount(route.amountOut);
+  if (quotedOutput === null || quotedOutput <= 0n) {
+    return {
+      allowed: false,
+      priceImpactPercentage: 0,
+      maxPriceImpactPercentage,
+      reason: 'Missing or malformed quoted output',
+    };
+  }
+
+  const expectedOutput = parseAmount(route.expectedAmountOut) ?? quotedOutput;
+  const priceImpactBps = calculatePriceImpactBps(expectedOutput, quotedOutput);
+  if (priceImpactBps === null) {
+    return {
+      allowed: false,
+      priceImpactPercentage: 0,
+      maxPriceImpactPercentage,
+      reason: 'Unable to compute price impact from quote data',
+    };
+  }
+
+  const priceImpactPercentage = Number(priceImpactBps) / 100;
+  const allowed = priceImpactBps <= BigInt(policy.maxPriceImpactBps);
+
+  return {
+    allowed,
+    priceImpactPercentage,
+    maxPriceImpactPercentage,
+    reason: allowed
+      ? undefined
+      : `Price impact ${priceImpactPercentage.toFixed(2)}% exceeds maximum ${maxPriceImpactPercentage.toFixed(2)}%`,
   };
 }
 

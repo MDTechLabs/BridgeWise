@@ -2,7 +2,7 @@ import { NormalizedQuote, QuoteRefreshConfig, RefreshState, RefreshTrigger } fro
 import { EventEmitter } from 'events';
 
 export interface QuoteRefreshTelemetry {
-  triggerType: RefreshTrigger['type'];
+  triggerType: RefreshTrigger['type'] | 'cache-read';
   attempt: number;
   durationMs: number;
   quoteCount: number;
@@ -27,9 +27,10 @@ export class QuoteRefreshEngine extends EventEmitter {
   private refreshQueue: Promise<void>[] = [];
   private lastParams: Record<string, any> = {};
   private lastTelemetry: QuoteRefreshTelemetry | null = null;
+  private telemetry: RouteTelemetryEvent[] = [];
 
   constructor(
-    private fetchQuotesFn: (params: any) => Promise<NormalizedQuote[]>,
+    private fetchQuotesFn: (params: any, options?: { signal: AbortSignal }) => Promise<NormalizedQuote[]>,
     config: QuoteRefreshConfig = {}
   ) {
     super();
@@ -42,6 +43,8 @@ export class QuoteRefreshEngine extends EventEmitter {
       retryDelayMs: 1000,
       fetchTimeoutMs: 10000,
       quoteTtlMs: 30000,
+      maxQuoteAgeMs: 60000,
+      supportedIntermediaryTokens: [],
       onRefresh: () => {},
       onError: () => {},
       onRefreshStart: () => {},
@@ -117,6 +120,7 @@ export class QuoteRefreshEngine extends EventEmitter {
 
     this.abortController = new AbortController();
     const startedAt = Date.now();
+    const decisionInputs = this.buildTelemetryInputs(trigger);
 
     try {
       this.setState({
@@ -141,7 +145,9 @@ export class QuoteRefreshEngine extends EventEmitter {
       });
 
       this.recordTelemetry({
+        ...decisionInputs,
         triggerType: trigger.type,
+        selectedRouteIds: quotes.map(q => q.id),
         attempt: this.state.retryCount + 1,
         durationMs: Date.now() - startedAt,
         quoteCount: quotes.length,
@@ -165,6 +171,8 @@ export class QuoteRefreshEngine extends EventEmitter {
       });
 
       this.recordTelemetry({
+        ...decisionInputs,
+        errorMessage: this.sanitizeErrorMessage(error as Error),
         triggerType: trigger.type,
         attempt: this.state.retryCount + 1,
         durationMs: Date.now() - startedAt,
@@ -237,7 +245,7 @@ export class QuoteRefreshEngine extends EventEmitter {
     }
 
     // Fall back to the configured TTL relative to the last refresh.
-    if (this.state.lastRefreshed) {
+    if (this.state.quotes.includes(quote) && this.state.lastRefreshed) {
       const age = now - this.state.lastRefreshed.getTime();
       if (age > this.config.quoteTtlMs) {
         return false;
@@ -269,6 +277,38 @@ export class QuoteRefreshEngine extends EventEmitter {
   }
 
   /**
+   * Build telemetry inputs without exposing secrets or raw provider payloads.
+   */
+  private buildTelemetryInputs(trigger: RefreshTrigger): RouteTelemetryEvent {
+    const params = trigger.type === 'parameter-change'
+      ? { ...this.lastParams, ...trigger.params }
+      : this.lastParams;
+
+    return {
+      timestamp: Date.now(),
+      triggerType: trigger.type,
+      amount: params.amount,
+      sourceChain: params.sourceChain,
+      destinationChain: params.destinationChain,
+      sourceToken: params.sourceToken,
+      destinationToken: params.destinationToken
+    };
+  }
+
+  public getTelemetry(): RouteTelemetryEvent[] {
+    return this.telemetry.map(e => ({ ...e }));
+  }
+
+  private sanitizeErrorMessage(error: Error): string {
+    if (!error || !error.message) return 'Unknown error';
+    // Strip anything that looks like a secret/token/URL credential
+    return error.message
+      .replace(/(https?:\/\/)[^\s@]+@/gi, '$1[redacted]@')
+      .replace(/(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+      .slice(0, 256);
+  }
+
+  /**
    * Fetch with retry logic
    */
   private async fetchWithRetry(trigger: RefreshTrigger): Promise<NormalizedQuote[]> {
@@ -283,11 +323,11 @@ export class QuoteRefreshEngine extends EventEmitter {
 
         const quotes = await this.fetchWithTimeout(params);
 
-        // Validate quotes
-        this.validateQuotes(quotes);
+        // Validate and sanitize quotes; reject unsafe/malformed responses
+        const sanitized = this.validateQuotes(quotes);
 
         // Reject expired quotes returned by providers; fail closed if none are usable.
-        const freshQuotes = this.filterFreshQuotes(quotes);
+        const freshQuotes = this.filterFreshQuotes(sanitized);
         if (freshQuotes.length === 0) {
           throw new Error('No valid, unexpired quotes returned by providers');
         }
@@ -296,7 +336,15 @@ export class QuoteRefreshEngine extends EventEmitter {
 
       } catch (error) {
         lastError = error as Error;
-        
+
+        // Do not retry on abort/timeout or validation failures that indicate unsafe data
+        if (lastError.name === 'QuoteFetchTimeoutError' || lastError.name === 'AbortError') {
+          throw lastError;
+        }
+        if (lastError.name === 'QuoteValidationError') {
+          throw lastError;
+        }
+
         if (attempt < this.config.maxRetries) {
           // Exponential backoff
           const delay = this.config.retryDelayMs * Math.pow(2, attempt - 1);
@@ -337,7 +385,9 @@ export class QuoteRefreshEngine extends EventEmitter {
     const timeoutPromise = new Promise<never>((_, reject) => {
       timeoutHandle = setTimeout(() => {
         timeoutController.abort();
-        reject(new Error(`Quote fetch timed out after ${timeoutMs}ms`));
+        const error = new Error(`Quote fetch timed out after ${timeoutMs}ms`);
+        error.name = 'QuoteFetchTimeoutError';
+        reject(error);
       }, timeoutMs);
     });
 
@@ -382,32 +432,93 @@ export class QuoteRefreshEngine extends EventEmitter {
   }
 
   /**
-   * Validate quotes data structure
+   * Validate and sanitize quotes data structure.
+   * Rejects malformed quotes, unsupported intermediary tokens, and stale validity windows.
+   * Never silently falls back to unsafe routes.
    */
-  private validateQuotes(quotes: NormalizedQuote[]): void {
+  private validateQuotes(quotes: NormalizedQuote[]): NormalizedQuote[] {
     if (!Array.isArray(quotes)) {
-      throw new Error('Invalid quote response: expected an array');
+      const err = new Error('Invalid provider response: expected an array of quotes');
+      err.name = 'QuoteValidationError';
+      throw err;
     }
 
-    quotes.forEach(quote => {
-      if (!quote || !quote.id || !quote.bridgeName || !quote.outputAmount) {
-        throw new Error('Invalid quote format: missing required fields');
+    const now = Date.now();
+    const supportedIntermediaries = new Set(
+      (this.config.supportedIntermediaryTokens || []).map(t => String(t).toLowerCase())
+    );
+
+    const sanitized: NormalizedQuote[] = [];
+
+    for (const quote of quotes) {
+      if (!quote || typeof quote !== 'object') {
+        const err = new Error('Invalid quote format: quote is not an object');
+        err.name = 'QuoteValidationError';
+        throw err;
       }
 
-      const expiresAt = (quote as any).expiresAt;
-      if (expiresAt !== undefined && expiresAt !== null) {
-        const expiryMs = typeof expiresAt === 'number' ? expiresAt : Date.parse(String(expiresAt));
-        if (!Number.isFinite(expiryMs)) {
-          throw new Error('Invalid quote format: malformed expiresAt');
+      if (!quote.id || !quote.bridgeName || !quote.outputAmount) {
+        const err = new Error('Invalid quote format: missing required fields');
+        err.name = 'QuoteValidationError';
+        throw err;
+      }
+
+      // Validate output amount is a positive finite number
+      const outputAmount = Number(quote.outputAmount);
+      if (!Number.isFinite(outputAmount) || outputAmount <= 0) {
+        const err = new Error(`Invalid quote format: invalid outputAmount for quote ${quote.id}`);
+        err.name = 'QuoteValidationError';
+        throw err;
+      }
+
+      // Reject unsupported intermediary tokens
+      const intermediaries = (quote as any).intermediaryTokens;
+      if (Array.isArray(intermediaries)) {
+        for (const token of intermediaries) {
+          const normalized = String(token).toLowerCase();
+          if (!supportedIntermediaries.has(normalized)) {
+            const err = new Error(
+              `Unsupported intermediary token "${token}" in quote ${quote.id}`
+            );
+            err.name = 'QuoteValidationError';
+            throw err;
+          }
         }
       }
-    });
+
+      // Reject stale quotes based on validity window
+      const expiresAt = (quote as any).expiresAt;
+      if (expiresAt !== undefined && expiresAt !== null) {
+        const expiry = typeof expiresAt === 'number' ? expiresAt : Date.parse(String(expiresAt));
+        if (!Number.isFinite(expiry) || expiry <= now) {
+          const err = new Error(`Stale quote ${quote.id}: validity window expired`);
+          err.name = 'QuoteValidationError';
+          throw err;
+        }
+      }
+
+      const updatedAt = (quote as any).updatedAt;
+      if (updatedAt !== undefined && updatedAt !== null) {
+        const updated = typeof updatedAt === 'number' ? updatedAt : Date.parse(String(updatedAt));
+        if (Number.isFinite(updated) && now - updated > this.config.maxQuoteAgeMs) {
+          const err = new Error(`Stale quote ${quote.id}: exceeds max quote age`);
+          err.name = 'QuoteValidationError';
+          throw err;
+        }
+      }
+
+      sanitized.push(quote);
+    }
+
+    return sanitized;
   }
 
   /**
    * Record sanitized refresh telemetry (no secrets or raw params).
    */
-  private recordTelemetry(telemetry: QuoteRefreshTelemetry): void {
+  private recordTelemetry(telemetry: QuoteRefreshTelemetry & Partial<RouteTelemetryEvent>): void {
+    this.telemetry.push({ timestamp: Date.now(), ...telemetry });
+    if (this.telemetry.length > 100) this.telemetry.shift();
     this.lastTelemetry = telemetry;
     this.emit('telemetry', telemetry);
   }
@@ -458,13 +569,29 @@ export class QuoteRefreshEngine extends EventEmitter {
    */
   public destroy(): void {
     this.stopAutoRefresh();
-    
+
     if (this.abortController) {
       this.abortController.abort();
     }
-    
+
     this.refreshQueue = [];
     this.lastTelemetry = null;
+    this.telemetry = [];
     this.removeAllListeners();
   }
+}
+
+export interface RouteTelemetryEvent {
+  timestamp: number;
+  triggerType: string;
+  amount?: any;
+  sourceChain?: any;
+  destinationChain?: any;
+  sourceToken?: any;
+  destinationToken?: any;
+  outcome?: 'success' | 'failure' | 'stale-rejected';
+  quoteCount?: number;
+  selectedRouteIds?: string[];
+  errorCode?: string;
+  errorMessage?: string;
 }

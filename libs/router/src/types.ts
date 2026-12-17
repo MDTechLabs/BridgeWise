@@ -17,6 +17,26 @@ export interface GraphNode {
   chain: string;
   /** Asset symbol (e.g. "USDC", "ETH", "XLM"). */
   asset: string;
+  /** Optional asset metadata (contract/mint address, decimals, registry key). */
+  assetMetadata?: AssetMetadata;
+}
+
+/**
+ * Asset metadata used to validate provider data against the supported registry.
+ */
+export interface AssetMetadata {
+  /** Canonical asset symbol (e.g. "USDC"). */
+  symbol: string;
+  /** Chain the asset lives on. */
+  chain: string;
+  /** On-chain contract or mint address (may be empty for native assets). */
+  address?: string;
+  /** Number of decimals for the asset. */
+  decimals: number;
+  /** Whether the asset is a native gas token for its chain. */
+  isNative?: boolean;
+  /** Registry key identifying the asset in the supported asset registry. */
+  registryKey?: string;
 }
 
 /**
@@ -37,6 +57,118 @@ export interface GraphEdge {
   liquidity: number;
   /** Whether the route is currently operational. */
   isActive: boolean;
+  /** Optional per-hop asset metadata for the source asset. */
+  sourceAsset?: AssetMetadata;
+  /** Optional per-hop asset metadata for the target asset. */
+  targetAsset?: AssetMetadata;
+  /** Optional per-hop swap/DEX fee in input asset units. */
+  swapFee?: number;
+  /** Optional per-hop relayer fee in input asset units. */
+  relayerFee?: number;
+  /** Optional per-hop price impact in basis points. */
+  priceImpactBps?: number;
+}
+
+/**
+ * Identity of a route — uniquely describes what is being routed.
+ */
+export interface RoutePathIdentity {
+  /** Source chain name (e.g. "stellar"). */
+  sourceChain: string;
+  /** Destination chain name (e.g. "ethereum"). */
+  destinationChain: string;
+  /** Source asset symbol. */
+  sourceAsset: string;
+  /** Destination asset symbol. */
+  destinationAsset: string;
+  /** Input amount in source asset base units (as a decimal string). */
+  amount: string;
+  /** Sorted set of bridge providers used by the route. */
+  providers: string[];
+}
+
+/**
+ * Validity window for a quote.
+ */
+export interface QuoteValidity {
+  /** ISO-8601 timestamp when the quote was issued. */
+  issuedAt: string;
+  /** ISO-8601 timestamp when the quote expires. */
+  expiresAt: string;
+}
+
+/**
+ * End-to-end fee breakdown across all route components.
+ */
+export interface FeeBreakdown {
+  /** Bridge protocol fees in source asset units. */
+  bridgeFee: number;
+  /** Swap/DEX fees in source asset units. */
+  swapFee: number;
+  /** Relayer fees in source asset units. */
+  relayerFee: number;
+  /** Gas cost in source asset units. */
+  gasFee: number;
+  /** Total of all fee components in source asset units. */
+  totalFee: number;
+}
+
+/**
+ * Gas cost estimates expressed in both source and destination native units.
+ */
+export interface GasEstimates {
+  /** Gas cost in source chain native units. */
+  sourceNative: number;
+  /** Gas cost in destination chain native units. */
+  destinationNative: number;
+  /** Source chain native asset symbol (e.g. "XLM"). */
+  sourceNativeSymbol: string;
+  /** Destination chain native asset symbol (e.g. "ETH"). */
+  destinationNativeSymbol: string;
+}
+
+/**
+ * Reason codes explaining why a route or quote was rejected.
+ */
+export type RouteRejectionReason =
+  | "unsupported-intermediary-token"
+  | "unsupported-asset"
+  | "unsupported-chain"
+  | "price-impact-exceeded"
+  | "stale-quote"
+  | "insufficient-liquidity"
+  | "slippage-exceeded"
+  | "provider-error"
+  | "provider-timeout"
+  | "malformed-provider-response"
+  | "simulation-reverted"
+  | "max-hops-exceeded"
+  | "no-route-found";
+
+/**
+ * Telemetry event recording route decision inputs and outcomes (no secrets).
+ */
+export interface RouteDecisionTelemetry {
+  /** Route identity the decision applies to. */
+  routeIdentity: RouteIdentity;
+  /** Strategy used for the decision. */
+  strategy: RoutingStrategy;
+  /** Whether a route was selected. */
+  accepted: boolean;
+  /** Rejection reason codes when not accepted. */
+  rejectionReasons?: RouteRejectionReason[];
+  /** Selected providers, if any. */
+  providers?: string[];
+  /** Total hops in the selected route. */
+  totalHops?: number;
+  /** Total fee in source asset units. */
+  totalFee?: number;
+  /** Price impact in basis points. */
+  priceImpactBps?: number;
+  /** Quote validity window, if a quote was produced. */
+  validity?: QuoteValidity;
+  /** ISO-8601 timestamp when the decision was made. */
+  decidedAt: string;
 }
 
 /**
@@ -45,8 +177,19 @@ export interface GraphEdge {
 export interface PathResult {
   /** The sequence of edges forming the path. */
   path: GraphEdge[];
+  routeId?: string;
+  validFrom?: number;
+  validUntil?: number;
+  /** Identity of the route. */
+  routeIdentity?: RoutePathIdentity;
+  /** Explicit principal amount in source asset units. */
+  principal?: number;
   /** Total estimated fee across all hops. */
   totalFee: number;
+  /** End-to-end fee breakdown across all route components. */
+  feeBreakdown?: FeeBreakdown;
+  /** Gas cost estimates in source and destination native units. */
+  gasEstimates?: GasEstimates;
   /** Total estimated time across all hops in milliseconds. */
   totalLatencyMs: number;
   /** Number of hops (edges) in the path. */
@@ -55,12 +198,27 @@ export interface PathResult {
   providers: string[];
   /** Composite score — lower is better (used for sorting). */
   score: number;
+  /** Quote validity window. */
+  validity?: QuoteValidity;
+  /** Slippage tolerance in basis points. */
+  slippageBps?: number;
+  /** Minimum received amount in destination asset units. */
+  minimumReceived?: number;
+  /** Aggregate price impact in basis points. */
+  priceImpactBps?: number;
+  /** Rejection reasons if the route is not acceptable. */
+  rejectionReasons?: RouteRejectionReason[];
 }
 
 /**
  * Routing strategy selection.
  */
 export type RoutingStrategy = "cheapest" | "fastest" | "balanced";
+
+/**
+ * Hook for validating assets/chains against the supported registry.
+ */
+export type SupportedRegistryHook = (asset: AssetMetadata) => boolean;
 
 /**
  * Options for configuring a routing request.
@@ -70,12 +228,18 @@ export interface RoutingOptions {
   strategy: RoutingStrategy;
   /** Maximum acceptable slippage in basis points (default: 100 = 1%). */
   maxSlippageBps?: number;
+  /** Route-level maximum acceptable price impact in basis points. */
+  maxPriceImpactBps?: number;
+  /** Quote time-to-live in milliseconds (default: 30000). */
+  quoteTtlMs?: number;
   /** Bridge providers to prefer (will weight edges from these providers lower). */
   preferProviders?: string[];
   /** Bridge providers to exclude from routing. */
   excludeProviders?: string[];
   /** Maximum number of hops allowed (default: 5). */
   maxHops?: number;
+  /** Hook validating assets/chains against the supported registry. */
+  supportedRegistry?: SupportedRegistryHook;
 }
 
 /**

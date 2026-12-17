@@ -21,7 +21,40 @@ export interface BridgeRoute {
     token: string;
     usdValue?: number;
   };
+  /** Gas cost estimate on the source chain, expressed in the source chain native unit. */
+  sourceGasEstimate?: {
+    amount: string;
+    token: string;
+    usdValue?: number;
+  };
+  /** Gas cost estimate on the destination chain, expressed in the destination chain native unit. */
+  destinationGasEstimate?: {
+    amount: string;
+    token: string;
+    usdValue?: number;
+  };
+  /** End-to-end fee breakdown across all route components. */
+  feeBreakdown?: {
+    /** Principal amount being bridged (input units). */
+    principal: string;
+    /** Bridge/provider fee. */
+    bridgeFee: string;
+    /** Protocol fee, if any. */
+    protocolFee?: string;
+    /** Gas cost on the source chain. */
+    sourceGas: string;
+    /** Gas cost on the destination chain. */
+    destinationGas: string;
+    /** Total fees including gas, in fee token units. */
+    totalFees: string;
+    /** Minimum amount received after slippage and fees. */
+    minimumReceived: string;
+    /** Token/unit the breakdown values are denominated in. */
+    token: string;
+  };
   slippage?: number; // percentage
+  /** Price impact of executing this route, as a percentage. */
+  priceImpact?: number;
   minAmount?: string;
   maxAmount?: string;
   requiresApproval?: boolean;
@@ -37,6 +70,10 @@ export interface BridgeRoute {
   chainId?: number | string;
   /** Contract target the route would execute against. */
   contractTarget?: string;
+  /** Whether the provider quote is stale/expired. */
+  stale?: boolean;
+  /** Whether the provider failed or timed out while producing this quote. */
+  providerFailed?: boolean;
 }
 
 export type ProviderCircuitState = 'closed' | 'open' | 'half-open';
@@ -109,9 +146,20 @@ export interface RankingCriteria {
   confidenceWeight: number; // 0-1, importance of confident estimates
   networkWeight: number; // 0-1, importance of real-time network conditions
   maxSlippage?: number; // maximum acceptable slippage percentage
+  /** Maximum acceptable price impact percentage for a route. */
+  maxPriceImpact?: number;
   maxTime?: number; // maximum acceptable time in minutes
   minSuccessRate?: number; // minimum acceptable success rate
   excludeProviders?: string[]; // providers to exclude
+  /** When true, routes exceeding maxPriceImpact are flagged instead of rejected. */
+  flagPriceImpactViolations?: boolean;
+}
+
+export interface PriceImpactPolicyDecision {
+  status: 'accepted' | 'flagged' | 'rejected';
+  reason?: string;
+  priceImpact?: number;
+  maxPriceImpact?: number;
 }
 
 export interface RankedRoute extends BridgeRoute {
@@ -125,6 +173,8 @@ export interface RankedRoute extends BridgeRoute {
     networkScore: number;
   };
   recommendation: 'best' | 'good' | 'acceptable' | 'risky';
+  /** Route-level maximum price impact policy decision. */
+  priceImpactPolicy: PriceImpactPolicyDecision;
 }
 
 export class RouteRanker {
@@ -136,8 +186,10 @@ export class RouteRanker {
     confidenceWeight: 0.15,
     networkWeight: 0.1,
     maxSlippage: 5.0, // 5%
+    maxPriceImpact: 3.0, // 3%
     maxTime: 60, // 1 hour
     minSuccessRate: 0.8, // 80%
+    flagPriceImpactViolations: false,
   };
 
   private providerHealth: Map<string, ProviderHealth> = new Map();
@@ -205,6 +257,7 @@ export class RouteRanker {
         .map(route => ({
           ...route,
           score: this.calculateFinalScore(route.breakdown, finalCriteria),
+          priceImpactPolicy: this.evaluatePriceImpactPolicy(route, finalCriteria),
         }))
         .sort((a, b) => b.score - a.score)
         .map((route, index) => ({
@@ -290,6 +343,11 @@ export class RouteRanker {
     // Reject expired or stale quotes.
     if (this.isQuoteExpired(route, now)) {
       return 'expired_quote';
+    }
+    if (route.providerFailed) return 'provider_failed';
+    if (route.stale) return 'stale_quote';
+    if (this.evaluatePriceImpactPolicy(route, criteria).status === 'rejected') {
+      return 'price_impact_exceeded';
     }
 
     // Check slippage
@@ -395,6 +453,41 @@ export class RouteRanker {
   }
 
   /**
+   * Evaluate the route-level maximum price impact policy for a route.
+   */
+  private evaluatePriceImpactPolicy(
+    route: BridgeRoute,
+    criteria: RankingCriteria
+  ): PriceImpactPolicyDecision {
+    if (criteria.maxPriceImpact === undefined) {
+      return { status: 'accepted', priceImpact: route.priceImpact };
+    }
+
+    if (route.priceImpact === undefined) {
+      return {
+        status: 'flagged',
+        reason: 'Price impact unavailable for route',
+        maxPriceImpact: criteria.maxPriceImpact,
+      };
+    }
+
+    if (route.priceImpact > criteria.maxPriceImpact) {
+      return {
+        status: criteria.flagPriceImpactViolations ? 'flagged' : 'rejected',
+        reason: `Price impact ${route.priceImpact}% exceeds maximum ${criteria.maxPriceImpact}%`,
+        priceImpact: route.priceImpact,
+        maxPriceImpact: criteria.maxPriceImpact,
+      };
+    }
+
+    return {
+      status: 'accepted',
+      priceImpact: route.priceImpact,
+      maxPriceImpact: criteria.maxPriceImpact,
+    };
+  }
+
+  /**
    * Calculate individual score components for a route
    */
   private calculateScoreBreakdown(
@@ -483,10 +576,20 @@ export class RouteRanker {
     if (route.fee.usdValue) {
       return route.fee.usdValue;
     }
-    
+
     // If no USD value, estimate based on token (this would need price data)
     // For now, return a placeholder
     return parseFloat(route.fee.amount);
+  }
+
+  /**
+   * Get the total end-to-end fee value in USD for comparison, including gas.
+   */
+  private getTotalFeeValue(route: BridgeRoute): number {
+    const base = this.getFeeValue(route);
+    const sourceGas = route.sourceGasEstimate?.usdValue ?? route.gasEstimate?.usdValue ?? 0;
+    const destinationGas = route.destinationGasEstimate?.usdValue ?? 0;
+    return base + sourceGas + destinationGas;
   }
 
   /**
