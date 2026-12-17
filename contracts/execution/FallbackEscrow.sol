@@ -36,6 +36,9 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
     ///         withdrawn as surplus (e.g. in-flight or pending liabilities).
     mapping(address => uint256) public totalObligations;
 
+    /// @notice Smallest amount accepted into escrow per token. Zero disables it.
+    mapping(address => uint256) public minimumEscrowAmount;
+
     /// @notice List of escrowed message IDs per recipient (for enumeration).
     mapping(address => bytes32[]) public recipientMessages;
 
@@ -94,6 +97,18 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
     /// @notice Thrown when an obligation release exceeds the reserved obligations.
     error InsufficientObligations(address token, uint256 requested, uint256 reserved);
 
+    /// @notice Thrown when the received amount differs from the amount requested.
+    error UnsupportedToken(address token, uint256 expected, uint256 received);
+
+    /// @notice Thrown when reserving more than the unencumbered balance.
+    error InsufficientLiquidity(address token, uint256 requested, uint256 available);
+
+    /// @notice Emitted when a token's dust threshold changes.
+    event MinimumEscrowAmountUpdated(address indexed token, uint256 previous, uint256 current);
+
+    /// @notice Thrown when a deposit is below the token's dust threshold.
+    error AmountBelowMinimum(address token, uint256 amount, uint256 minimum);
+
     /// @param admin Address granted ownership.
     constructor(address admin) Ownable(admin) {}
 
@@ -108,10 +123,26 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
         address recipient,
         address token,
         uint256 amount
-    ) external onlyOwner {
+    ) external onlyOwner nonReentrant {
         if (escrows[messageId].amount > 0) revert AlreadyEscrowed(messageId);
+        // Only the recipient can claim, so a zero recipient would lock the funds.
+        if (recipient == address(0)) revert ZeroAddress();
 
+        // Nothing moves, so nothing is recorded. The event is kept for observers.
+        if (amount == 0) {
+            emit TokensEscrowed(messageId, recipient, token, 0);
+            return;
+        }
+
+        // Dust is refused, never absorbed, so the sender keeps it.
+        uint256 minimum = minimumEscrowAmount[token];
+        if (amount < minimum) revert AmountBelowMinimum(token, amount, minimum);
+
+        // A liability is recorded only if the tokens behind it actually arrived.
+        uint256 balanceBefore = IERC20(token).balanceOf(address(this));
         IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
+        uint256 received = IERC20(token).balanceOf(address(this)) - balanceBefore;
+        if (received != amount) revert UnsupportedToken(token, amount, received);
 
         escrows[messageId] = EscrowEntry({
             amount: amount,
@@ -127,27 +158,28 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
         emit TokensEscrowed(messageId, recipient, token, amount);
     }
 
+    /// @notice Set the dust threshold for a token. Existing entries stay claimable.
+    function setMinimumEscrowAmount(address token, uint256 minimum) external onlyOwner {
+        if (token == address(0)) revert ZeroAddress();
+        emit MinimumEscrowAmountUpdated(token, minimumEscrowAmount[token], minimum);
+        minimumEscrowAmount[token] = minimum;
+    }
+
     /// @notice Claim escrowed tokens for a specific message ID.
     /// @param messageId The message ID to claim.
     function claimEscrowedTokens(bytes32 messageId) external nonReentrant {
         EscrowEntry storage entry = escrows[messageId];
         if (entry.amount == 0) revert NothingToClaim(messageId);
         if (entry.claimed) revert NothingToClaim(messageId);
+        if (msg.sender != entry.recipient) revert NotRecipient();
 
         entry.claimed = true;
         uint256 amount = entry.amount;
         address token = entry.token;
         address rec = entry.recipient;
 
-        if (totalEntitlements[token] >= amount) {
-            totalEntitlements[token] -= amount;
-        } else {
-            totalEntitlements[token] = 0;
-        }
-
-        if (rec != address(0) && claimable[rec][token] >= amount) {
-            claimable[rec][token] -= amount;
-        }
+        totalEntitlements[token] -= amount;
+        claimable[rec][token] -= amount;
 
         IERC20(token).safeTransfer(msg.sender, amount);
 
@@ -162,6 +194,9 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
     function reserveObligations(address token, uint256 amount) external onlyOwner {
         if (token == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
+
+        (, , uint256 available, ) = liquidityPosition(token);
+        if (amount > available) revert InsufficientLiquidity(token, amount, available);
 
         uint256 previous = totalObligations[token];
         totalObligations[token] = previous + amount;
@@ -226,13 +261,21 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
         return claimable[recipient][token];
     }
 
+    /// @notice Balance held, what is owed from it, and the difference either way.
+    /// @dev `available` and `shortfall` are never both non-zero.
+    function liquidityPosition(
+        address token
+    ) public view returns (uint256 held, uint256 liabilities, uint256 available, uint256 shortfall) {
+        held = IERC20(token).balanceOf(address(this));
+        liabilities = totalEntitlements[token] + totalObligations[token];
+        if (held >= liabilities) available = held - liabilities;
+        else shortfall = liabilities - held;
+    }
+
     /// @notice Get unencumbered surplus available for emergency withdrawal.
     /// @dev Surplus excludes both user entitlements and reserved outstanding obligations.
-    function getAvailableSurplus(address token) external view returns (uint256) {
-        uint256 held = IERC20(token).balanceOf(address(this));
-        uint256 protectedReserve = totalEntitlements[token] + totalObligations[token];
-        if (held <= protectedReserve) return 0;
-        return held - protectedReserve;
+    function getAvailableSurplus(address token) external view returns (uint256 available) {
+        (, , available, ) = liquidityPosition(token);
     }
 
     /// @notice Get all escrowed message IDs for a recipient.
