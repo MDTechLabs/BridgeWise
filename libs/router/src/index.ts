@@ -16,6 +16,12 @@ export type {
   PathResult,
   RoutingOptions,
   RoutingStrategy,
+  RouteIdentity,
+  FeeBreakdown,
+  GasEstimate,
+  PriceImpactPolicy,
+  RouteRejectionReason,
+  RouteDecisionTelemetry,
 } from "./types";
 
 export { parseCorpusFile, assertCorpusConsistent, CorpusValidationError, CORPUS_LIMITS } from "./regression/corpus-validator";

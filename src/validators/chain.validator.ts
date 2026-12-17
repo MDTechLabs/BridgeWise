@@ -53,6 +53,52 @@ export interface ChainValidationResult {
 }
 
 /**
+ * A single hop in a multi-hop route.
+ */
+export interface RouteHop {
+  fromChainId: number;
+  toChainId: number;
+  bridge?: string;
+  /** Optional contract target (e.g. bridge router) that must be a valid address. */
+  contractTarget?: string;
+}
+
+/**
+ * Full route descriptor used for execution-time revalidation.
+ */
+export interface RouteDescriptor {
+  sourceChainId: number;
+  destinationChainId: number;
+  hops: RouteHop[];
+  /** Optional expected chain ID reported by the provider/RPC for revalidation. */
+  expectedChainId?: number;
+}
+
+/**
+ * Structured result of validating a full route (source, intermediaries, destination).
+ */
+export interface RouteValidationResult {
+  isValid: boolean;
+  errors: string[];
+  warnings: string[];
+  /** Per-hop validation results, aligned with the input hops. */
+  hopResults: Array<{
+    index: number;
+    fromChainId: number;
+    toChainId: number;
+    isValid: boolean;
+    errors: string[];
+    supportedBridges: string[];
+  }>;
+  /** Unsupported intermediary chain IDs encountered in the route. */
+  unsupportedIntermediaryChains: number[];
+  /** Invalid contract targets encountered in the route. */
+  invalidContractTargets: Array<{ index: number; target: string; reason: string }>;
+}
+
+const ADDRESS_REGEX = /^0x[a-fA-F0-9]{40}$/;
+
+/**
  * Enhanced validator for chain pairs in cross-chain transfers.
  * Validates chain support, bridge compatibility, and provides alternative route suggestions.
  */
@@ -367,6 +413,165 @@ export class ChainValidator {
     if (bridge) {
       bridge.maintenanceMode = maintenanceMode;
       this.logger.log(`Bridge ${bridgeName} maintenance mode: ${maintenanceMode}`);
+    }
+  }
+
+  /**
+   * Validate a full route (source, intermediaries, destination) for execution-time
+   * revalidation. Verifies that every chain in the route is supported, that each hop
+   * has bridge compatibility, and that any contract targets are well-formed addresses.
+   *
+   * @param route - The route descriptor to validate
+   * @returns Structured validation result with per-hop errors
+   */
+  validateRoute(route: RouteDescriptor): RouteValidationResult {
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    const hopResults: RouteValidationResult['hopResults'] = [];
+    const unsupportedIntermediaryChains: number[] = [];
+    const invalidContractTargets: RouteValidationResult['invalidContractTargets'] = [];
+
+    // Revalidate expected chain ID if provided by the provider/RPC.
+    if (route.expectedChainId !== undefined && route.expectedChainId !== route.sourceChainId) {
+      errors.push(
+        `Chain ID mismatch: expected ${route.sourceChainId} but provider reported ${route.expectedChainId}`,
+      );
+    }
+
+    // Validate source and destination chains.
+    if (!this.isChainSupported(route.sourceChainId)) {
+      errors.push(`Source chain ID ${route.sourceChainId} is not supported`);
+    }
+    if (!this.isChainSupported(route.destinationChainId)) {
+      errors.push(`Destination chain ID ${route.destinationChainId} is not supported`);
+    }
+    if (route.sourceChainId === route.destinationChainId) {
+      errors.push('Source and destination chains must be different');
+    }
+
+    if (!Array.isArray(route.hops) || route.hops.length === 0) {
+      errors.push('Route must contain at least one hop');
+      return {
+        isValid: false,
+        errors,
+        warnings,
+        hopResults,
+        unsupportedIntermediaryChains,
+        invalidContractTargets,
+      };
+    }
+
+    // Validate hop continuity: first hop must start at source, last must end at destination,
+    // and each hop must chain into the next.
+    const firstHop = route.hops[0];
+    const lastHop = route.hops[route.hops.length - 1];
+    if (firstHop.fromChainId !== route.sourceChainId) {
+      errors.push(
+        `First hop starts at chain ${firstHop.fromChainId} but source chain is ${route.sourceChainId}`,
+      );
+    }
+    if (lastHop.toChainId !== route.destinationChainId) {
+      errors.push(
+        `Last hop ends at chain ${lastHop.toChainId} but destination chain is ${route.destinationChainId}`,
+      );
+    }
+
+    route.hops.forEach((hop, index) => {
+      const hopErrors: string[] = [];
+
+      // Continuity check between consecutive hops.
+      if (index > 0) {
+        const prevHop = route.hops[index - 1];
+        if (prevHop.toChainId !== hop.fromChainId) {
+          hopErrors.push(
+            `Hop ${index} starts at chain ${hop.fromChainId} but previous hop ended at ${prevHop.toChainId}`,
+          );
+        }
+      }
+
+      // Every hop chain must be supported.
+      if (!this.isChainSupported(hop.fromChainId)) {
+        hopErrors.push(`Hop ${index} source chain ID ${hop.fromChainId} is not supported`);
+        if (index > 0 && index < route.hops.length - 1) {
+          unsupportedIntermediaryChains.push(hop.fromChainId);
+        }
+      }
+      if (!this.isChainSupported(hop.toChainId)) {
+        hopErrors.push(`Hop ${index} destination chain ID ${hop.toChainId} is not supported`);
+        if (index < route.hops.length - 1) {
+          unsupportedIntermediaryChains.push(hop.toChainId);
+        }
+      }
+
+      // Same-chain hop is invalid.
+      if (hop.fromChainId === hop.toChainId) {
+        hopErrors.push(`Hop ${index} has identical source and destination chain ${hop.fromChainId}`);
+      }
+
+      // Bridge compatibility for the hop pair.
+      const supportedBridges = this.getSupportedBridgesForPair(hop.fromChainId, hop.toChainId);
+      if (supportedBridges.length === 0) {
+        hopErrors.push(
+          `No bridge supports hop ${index}: ${hop.fromChainId} → ${hop.toChainId}`,
+        );
+      } else if (hop.bridge && !supportedBridges.includes(hop.bridge)) {
+        hopErrors.push(
+          `Bridge ${hop.bridge} does not support hop ${index}: ${hop.fromChainId} → ${hop.toChainId}`,
+        );
+      }
+
+      // Contract target validation (if provided).
+      if (hop.contractTarget !== undefined) {
+        if (typeof hop.contractTarget !== 'string' || !ADDRESS_REGEX.test(hop.contractTarget)) {
+          const reason = 'Contract target is not a valid EVM address';
+          hopErrors.push(`Hop ${index}: ${reason}`);
+          invalidContractTargets.push({ index, target: String(hop.contractTarget), reason });
+        }
+      }
+
+      hopResults.push({
+        index,
+        fromChainId: hop.fromChainId,
+        toChainId: hop.toChainId,
+        isValid: hopErrors.length === 0,
+        errors: hopErrors,
+        supportedBridges,
+      });
+
+      errors.push(...hopErrors);
+    });
+
+    // Deduplicate unsupported intermediary chains.
+    const uniqueUnsupported = Array.from(new Set(unsupportedIntermediaryChains));
+
+    if (errors.length === 0) {
+      this.logger.debug(
+        `Route validated: ${route.sourceChainId} → ${route.destinationChainId} ` +
+        `(${route.hops.length} hop(s))`,
+      );
+    }
+
+    return {
+      isValid: errors.length === 0,
+      errors,
+      warnings,
+      hopResults,
+      unsupportedIntermediaryChains: uniqueUnsupported,
+      invalidContractTargets,
+    };
+  }
+
+  /**
+   * Throws InvalidChainPairError if the full route fails validation.
+   */
+  validateRouteOrThrow(route: RouteDescriptor): void {
+    const result = this.validateRoute(route);
+    if (!result.isValid) {
+      throw new InvalidChainPairError(
+        route.sourceChainId,
+        route.destinationChainId,
+        result.errors.join('; '),
+      );
     }
   }
 }

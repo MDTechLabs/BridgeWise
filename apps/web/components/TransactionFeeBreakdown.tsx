@@ -26,7 +26,189 @@ export interface FeeBreakdownProps {
   isLoading?: boolean;
   /** Additional className for the outer wrapper */
   className?: string;
+
+  // --- End-to-end route component fees (all optional, backward compatible) ---
+
+  /** Swap / DEX fee (in token units) */
+  swapFee?: number;
+  /** Relayer fee (in token units) */
+  relayerFee?: number;
+  /** Gas cost on the source chain, in source native units (e.g. ETH) */
+  sourceGasFeeNative?: number;
+  /** Symbol of the source chain native token, e.g. "ETH" */
+  sourceNativeToken?: string;
+  /** Gas cost on the destination chain, in destination native units */
+  destinationGasFeeNative?: number;
+  /** Symbol of the destination chain native token, e.g. "MATIC" */
+  destinationNativeToken?: string;
+  /** Principal amount being bridged (in token units) */
+  principal?: number;
+  /** Minimum amount received after fees and slippage (in token units) */
+  minReceived?: number;
 }
+======
+
+<<<<<<< SEARCH
+  const totalFee = bridgeFee + gasFee;
+=======
+  const swapFee = propsSwapFee ?? 0;
+  const relayerFee = propsRelayerFee ?? 0;
+  const totalFee = bridgeFee + gasFee + swapFee + relayerFee;
+======
+
+<<<<<<< SEARCH
+export function TransactionFeeBreakdown({
+  bridgeFee,
+  gasFee,
+  token,
+  tokenPriceUsd,
+  slippagePercent,
+  isLoading = false,
+  className,
+}: FeeBreakdownProps) {
+  const swapFee = propsSwapFee ?? 0;
+  const relayerFee = propsRelayerFee ?? 0;
+  const totalFee = bridgeFee + gasFee + swapFee + relayerFee;
+=======
+export function TransactionFeeBreakdown({
+  bridgeFee,
+  gasFee,
+  token,
+  tokenPriceUsd,
+  slippagePercent,
+  isLoading = false,
+  className,
+  swapFee: propsSwapFee,
+  relayerFee: propsRelayerFee,
+  sourceGasFeeNative,
+  sourceNativeToken,
+  destinationGasFeeNative,
+  destinationNativeToken,
+  principal,
+  minReceived,
+}: FeeBreakdownProps) {
+  const swapFee = propsSwapFee ?? 0;
+  const relayerFee = propsRelayerFee ?? 0;
+  const totalFee = bridgeFee + gasFee + swapFee + relayerFee;
+======
+
+<<<<<<< SEARCH
+            <FeeRow
+              label="Bridge fee"
+              sublabel="Charged by the bridge protocol"
+              amount={bridgeFee}
+              token={token}
+              tokenPriceUsd={tokenPriceUsd}
+            />
+
+            <FeeRow
+              label="Estimated gas"
+              sublabel="Network execution cost"
+              amount={gasFee}
+              token={token}
+              tokenPriceUsd={tokenPriceUsd}
+            />
+=======
+            {principal != null && (
+              <FeeRow
+                label="Principal"
+                sublabel="Amount being bridged"
+                amount={principal}
+                token={token}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
+
+            <FeeRow
+              label="Bridge fee"
+              sublabel="Charged by the bridge protocol"
+              amount={bridgeFee}
+              token={token}
+              tokenPriceUsd={tokenPriceUsd}
+            />
+
+            {swapFee > 0 && (
+              <FeeRow
+                label="Swap / DEX fee"
+                sublabel="Liquidity provider fee"
+                amount={swapFee}
+                token={token}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
+
+            {relayerFee > 0 && (
+              <FeeRow
+                label="Relayer fee"
+                sublabel="Destination execution relayer"
+                amount={relayerFee}
+                token={token}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
+
+            <FeeRow
+              label="Estimated gas"
+              sublabel="Network execution cost"
+              amount={gasFee}
+              token={token}
+              tokenPriceUsd={tokenPriceUsd}
+            />
+
+            {sourceGasFeeNative != null && (
+              <FeeRow
+                label="Source gas"
+                sublabel="Source chain native units"
+                amount={sourceGasFeeNative}
+                token={sourceNativeToken ?? 'native'}
+              />
+            )}
+
+            {destinationGasFeeNative != null && (
+              <FeeRow
+                label="Destination gas"
+                sublabel="Destination chain native units"
+                amount={destinationGasFeeNative}
+                token={destinationNativeToken ?? 'native'}
+              />
+            )}
+======
+
+<<<<<<< SEARCH
+            {/* Total */}
+            <FeeRow
+              label="Total fees"
+              amount={totalFee}
+              token={token}
+              tokenPriceUsd={tokenPriceUsd}
+              highlight
+            />
+=======
+            {/* Total */}
+            <FeeRow
+              label="Total fees"
+              amount={totalFee}
+              token={token}
+              tokenPriceUsd={tokenPriceUsd}
+              highlight
+            />
+
+            {minReceived != null && (
+              <FeeRow
+                label="Minimum received"
+                sublabel="After fees and slippage"
+                amount={minReceived}
+                token={token}
+                tokenPriceUsd={tokenPriceUsd}
+                highlight
+              />
+            )}
+======
+
+<<<<<<< SEARCH
+export default TransactionFeeBreakdown;
+=======
+export default TransactionFeeBreakdown;
 
 // ---------------------------------------------------------------------------
 // Helpers

@@ -5,6 +5,14 @@ export interface Route {
   toTokenAddress: string;
   amountIn: string; // in wei or smallest unit
   amountOutMin: string; // minimum output amount
+  /** Quoted output amount from the provider (in wei or smallest unit). */
+  amountOut?: string;
+  /** Expected output at the reference/spot price (in wei or smallest unit). */
+  expectedAmountOut?: string;
+  /** Available liquidity of the route's pool(s) in output token units. */
+  liquidity?: string;
+  /** Slippage tolerance in basis points (e.g., 50 = 0.5%). */
+  slippageBps?: number;
   // other route details...
 }
 
@@ -12,45 +20,173 @@ export interface SlippageEstimate {
   slippagePercentage: number; // slippage as a percentage (e.g., 0.5 for 0.5%)
   estimatedLoss: string; // estimated loss in output token amount (in wei or smallest unit)
   expectedOutput: string; // expected output amount without slippage
+  quotedOutput: string; // quoted output amount from the provider
+  minimumReceived: string; // minimum output amount the user will accept
+  priceImpactPercentage: number; // price impact as a percentage (e.g., 1.25 for 1.25%)
+}
+
+export interface PriceImpactPolicy {
+  /** Maximum allowed price impact in basis points (e.g., 100 = 1%). */
+  maxPriceImpactBps: number;
+}
+
+export interface PriceImpactCheckResult {
+  allowed: boolean;
+  priceImpactPercentage: number;
+  maxPriceImpactPercentage: number;
+  reason?: string;
+}
+
+const BPS_DENOMINATOR = 10_000n;
+const DEFAULT_SLIPPAGE_BPS = 50; // 0.5%
+
+/**
+ * Safely parse a non-negative integer amount string (wei or smallest unit).
+ * Returns null for missing, malformed, negative or non-integer values.
+ */
+export function parseAmount(value: string | undefined | null): bigint | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  try {
+    return BigInt(trimmed);
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Calculate slippage for a given route.
- * This is a simplified model. In production, you might want to use more sophisticated
- * models based on pool liquidity, token volatility, etc.
+ * Compute price impact (in bps) from the expected output at the reference price
+ * and the quoted output. Returns null when inputs are invalid or expected output is zero.
+ */
+export function calculatePriceImpactBps(
+  expectedOutput: bigint,
+  quotedOutput: bigint,
+): bigint | null {
+  if (expectedOutput <= 0n || quotedOutput < 0n) {
+    return null;
+  }
+  if (quotedOutput >= expectedOutput) {
+    return 0n;
+  }
+  const impact = ((expectedOutput - quotedOutput) * BPS_DENOMINATOR) / expectedOutput;
+  return impact;
+}
+
+/**
+ * Calculate slippage and price impact for a given route using validated quote data.
+ * Throws when required quote data is missing or malformed so callers never act on
+ * placeholder estimates.
  */
 export function calculateSlippage(route: Route): SlippageEstimate {
-  // Convert string amounts to numbers for calculation
-  const amountIn = BigInt(route.amountIn);
-  const amountOutMin = BigInt(route.amountOutMin);
+  const amountIn = parseAmount(route.amountIn);
+  if (amountIn === null || amountIn <= 0n) {
+    throw new Error('Invalid route amountIn: expected a positive integer string');
+  }
 
-  // Expected output is the amountOutMin plus some slippage tolerance? Actually,
-  // amountOutMin is the minimum amount the user is willing to accept.
-  // Slippage can be calculated as: (expectedOutput - amountOutMin) / expectedOutput * 100
-  // But we don't have expectedOutput directly.
-  // For simplicity, let's assume the expected output is based on a constant product formula
-  // or we can get it from a quote. Since we don't have that, we'll use a placeholder.
+  const quotedOutput = parseAmount(route.amountOut);
+  if (quotedOutput === null || quotedOutput <= 0n) {
+    throw new Error('Invalid route amountOut: expected a positive integer string');
+  }
 
-  // In a real implementation, you would fetch the expected output from a pricing service
-  // or from the route data provided by the bridge aggregator.
-  // For now, we'll simulate an expected output as amountIn * (some price) and then
-  // calculate slippage based on the difference between expected and amountOutMin.
+  const expectedOutput = parseAmount(route.expectedAmountOut) ?? quotedOutput;
 
-  // Placeholder: assume 1:1 price for simplicity (not realistic but for demonstration)
-  const expectedOutput = amountIn; // 1:1 ratio
+  const slippageBps =
+    typeof route.slippageBps === 'number' &&
+    Number.isInteger(route.slippageBps) &&
+    route.slippageBps >= 0 &&
+    route.slippageBps <= Number(BPS_DENOMINATOR)
+      ? BigInt(route.slippageBps)
+      : BigInt(DEFAULT_SLIPPAGE_BPS);
 
-  // Slippage percentage = ((expectedOutput - amountOutMin) / expectedOutput) * 100
-  const slippageBN = ((expectedOutput - amountOutMin) * 100n) / expectedOutput;
-  const slippagePercentage = Number(slippageBN) / 100; // Convert to decimal percentage (e.g., 0.5 for 0.5%)
+  // Minimum received derived from quoted output and slippage tolerance.
+  const minimumReceived = (quotedOutput * (BPS_DENOMINATOR - slippageBps)) / BPS_DENOMINATOR;
 
-  // Estimated loss in output token amount
-  const estimatedLossBN = expectedOutput - amountOutMin;
-  const estimatedLoss = estimatedLossBN.toString();
+  // If the route already specifies amountOutMin, honor the stricter (higher) bound.
+  const providedMin = parseAmount(route.amountOutMin);
+  const effectiveMinimum =
+    providedMin !== null && providedMin > minimumReceived ? providedMin : minimumReceived;
+
+  const estimatedLossBN = expectedOutput > effectiveMinimum ? expectedOutput - effectiveMinimum : 0n;
+
+  const priceImpactBps = calculatePriceImpactBps(expectedOutput, quotedOutput) ?? 0n;
+  const priceImpactPercentage = Number(priceImpactBps) / 100;
+
+  // Slippage percentage relative to expected output.
+  const slippagePercentage =
+    expectedOutput > 0n
+      ? Number((estimatedLossBN * BPS_DENOMINATOR) / expectedOutput) / 100
+      : 0;
 
   return {
     slippagePercentage,
-    estimatedLoss,
+    estimatedLoss: estimatedLossBN.toString(),
     expectedOutput: expectedOutput.toString(),
+    quotedOutput: quotedOutput.toString(),
+    minimumReceived: effectiveMinimum.toString(),
+    priceImpactPercentage,
+  };
+}
+
+/**
+ * Check a route's price impact against a maximum price-impact policy.
+ * Returns a structured result instead of throwing so callers can surface reasons.
+ */
+export function checkPriceImpactPolicy(
+  route: Route,
+  policy: PriceImpactPolicy,
+): PriceImpactCheckResult {
+  if (
+    !policy ||
+    typeof policy.maxPriceImpactBps !== 'number' ||
+    !Number.isInteger(policy.maxPriceImpactBps) ||
+    policy.maxPriceImpactBps < 0
+  ) {
+    return {
+      allowed: false,
+      priceImpactPercentage: 0,
+      maxPriceImpactPercentage: 0,
+      reason: 'Invalid price impact policy',
+    };
+  }
+
+  const maxPriceImpactPercentage = policy.maxPriceImpactBps / 100;
+
+  const quotedOutput = parseAmount(route.amountOut);
+  if (quotedOutput === null || quotedOutput <= 0n) {
+    return {
+      allowed: false,
+      priceImpactPercentage: 0,
+      maxPriceImpactPercentage,
+      reason: 'Missing or malformed quoted output',
+    };
+  }
+
+  const expectedOutput = parseAmount(route.expectedAmountOut) ?? quotedOutput;
+  const priceImpactBps = calculatePriceImpactBps(expectedOutput, quotedOutput);
+  if (priceImpactBps === null) {
+    return {
+      allowed: false,
+      priceImpactPercentage: 0,
+      maxPriceImpactPercentage,
+      reason: 'Unable to compute price impact from quote data',
+    };
+  }
+
+  const priceImpactPercentage = Number(priceImpactBps) / 100;
+  const allowed = priceImpactBps <= BigInt(policy.maxPriceImpactBps);
+
+  return {
+    allowed,
+    priceImpactPercentage,
+    maxPriceImpactPercentage,
+    reason: allowed
+      ? undefined
+      : `Price impact ${priceImpactPercentage.toFixed(2)}% exceeds maximum ${maxPriceImpactPercentage.toFixed(2)}%`,
   };
 }
 
