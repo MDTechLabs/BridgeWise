@@ -127,6 +127,22 @@ describe('BlacklistSafeEscrow', function () {
     expect(await escrow.totalClaimable()).to.equal(0);
   });
 
+  it('refuses deposits during a shortfall until it is funded', async function () {
+    const { escrow, token, alice, bob } = await deployFixture();
+    const amount = ethers.parseEther('100');
+    await escrow.connect(alice).deposit(amount);
+    await token.burnFrom(await escrow.getAddress(), 1n);
+
+    expect(await escrow.shortfall()).to.equal(1n);
+    await expect(escrow.connect(bob).deposit(amount))
+      .to.be.revertedWithCustomError(escrow, 'Shortfall')
+      .withArgs(amount - 1n, amount);
+
+    await token.mint(await escrow.getAddress(), 1n);
+    await escrow.connect(bob).deposit(amount);
+    expect(await escrow.shortfall()).to.equal(0n);
+  });
+
   it('property: liabilities stay backed across deposit/payout/block/redirect sequences', async function () {
     const { escrow, token, alice, bob, carol, alternate } = await deployFixture();
     const users = [alice, bob, carol];

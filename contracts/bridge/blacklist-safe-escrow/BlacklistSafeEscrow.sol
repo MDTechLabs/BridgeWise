@@ -28,6 +28,8 @@ interface IERC20Like {
 ///        recipient's claim. The recipient can redirect it to an alternate
 ///        address (`claim(to)`), which is the only recovery path.
 ///      - No admin/rescue path can touch assets backing either liability.
+///      - While the balance is below the liabilities (rebase, seizure), new
+///        deposits are refused so they cannot pay for the existing gap.
 contract BlacklistSafeEscrow {
     error ZeroAddress();
     error ZeroAmount();
@@ -37,6 +39,7 @@ contract BlacklistSafeEscrow {
     error TokenTransferFailed();
     error RescueExceedsSurplus(uint256 surplus, uint256 requested);
     error Reentrancy();
+    error Shortfall(uint256 balance, uint256 liabilities);
 
     event Deposited(address indexed user, uint256 requested, uint256 credited);
     event PayoutInitiated(
@@ -75,6 +78,8 @@ contract BlacklistSafeEscrow {
     function deposit(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
         uint256 before = token.balanceOf(address(this));
+        uint256 owed = totalEscrowed + totalClaimable;
+        if (before < owed) revert Shortfall(before, owed);
         _safeTransfer(
             address(token),
             abi.encodeCall(
@@ -166,6 +171,14 @@ contract BlacklistSafeEscrow {
         liabilities = totalEscrowed + totalClaimable;
         surplus = balance > liabilities ? balance - liabilities : 0;
         healthy = balance >= liabilities;
+    }
+
+    /// @notice Amount missing against outstanding claims. Zero when healthy.
+    ///         Anyone can close a gap by transferring tokens to the escrow.
+    function shortfall() external view returns (uint256) {
+        uint256 balance = token.balanceOf(address(this));
+        uint256 owed = totalEscrowed + totalClaimable;
+        return balance >= owed ? 0 : owed - balance;
     }
 
     function _attemptPayout(address recipient) internal returns (bool delivered) {
