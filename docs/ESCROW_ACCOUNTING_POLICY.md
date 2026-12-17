@@ -39,3 +39,8 @@ conversion and so no rounding.
 4. A surplus is unencumbered and may be withdrawn after it has been explained.
 
 Claims are paid first come, first served during a shortfall.
+
+## Zero-value transfers
+
+A zero amount writes no entry, adds nothing to the recipient's message list and
+does not use up the message ID. It still emits `TokensEscrowed` with amount 0.

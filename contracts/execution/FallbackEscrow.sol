@@ -119,6 +119,12 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
         // Only the recipient can claim, so a zero recipient would lock the funds.
         if (recipient == address(0)) revert ZeroAddress();
 
+        // Nothing moves, so nothing is recorded. The event is kept for observers.
+        if (amount == 0) {
+            emit TokensEscrowed(messageId, recipient, token, 0);
+            return;
+        }
+
         // A liability is recorded only if the tokens behind it actually arrived.
         uint256 balanceBefore = IERC20(token).balanceOf(address(this));
         IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
