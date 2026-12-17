@@ -107,6 +107,13 @@ interface TransferRecord {
   status: TransferStatus;
   attempts: number;
   finalizedAt?: number;
+  /**
+   * Absolute model time at which the liquidity reservation backing this
+   * locked transfer expires. Set when the deposit is finalized; undefined
+   * until then. Expiry releases the reservation back to available liquidity
+   * without altering delivered/refunded/fee accounting.
+   */
+  reservationExpiresAt?: number;
 }
 
 interface Ledger {
@@ -117,6 +124,8 @@ interface Ledger {
   delivered: bigint;
   refunded: bigint;
   fees: bigint;
+  /** Liquidity principal returned to LPs; never touches held/delivered/fees. */
+  withdrawn: bigint;
   /** Corroborated on-chain balance; undefined until two sources agree. */
   observedBalance?: bigint;
 }
@@ -135,6 +144,8 @@ export interface EscrowStateSnapshot {
     delivered: string;
     refunded: string;
     fees: string;
+    withdrawn: string;
+    reserved: string;
     observedBalance: string | null;
   }>;
   transfers: Array<{
@@ -143,6 +154,7 @@ export interface EscrowStateSnapshot {
     attempts: number;
     amount: string;
     fee: string;
+    reservationExpiresAt: number | null;
   }>;
   consumed: string[];
 }
@@ -163,6 +175,12 @@ export interface BridgeEscrowModelOptions {
   readonly guardians: readonly string[];
   readonly parameterSet: string;
   readonly now?: number;
+  /**
+   * Lifetime (in model time) of a liquidity reservation once a deposit is
+   * finalized. Must be positive; defaults to 86_400. Configuration changes
+   * never retroactively alter reservations already created.
+   */
+  readonly reservationTtl?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -174,6 +192,7 @@ export class BridgeEscrowModel {
   private isFrozen = false;
   private needsRecovery = false;
   private recoveryCount = 0;
+  private reservationTtl: number;
   private readonly profiles = new Map<string, ChainProfile>();
   private readonly ledgers = new Map<string, Ledger>();
   private readonly transfers = new Map<string, TransferRecord>();
@@ -188,6 +207,9 @@ export class BridgeEscrowModel {
     if (!Number.isSafeInteger(options.now ?? 0) || (options.now ?? 0) < 0) {
       throw new EscrowSpecError('invalid-clock');
     }
+    const ttl = options.reservationTtl ?? 86_400;
+    if (!Number.isSafeInteger(ttl) || ttl < 1) throw new EscrowSpecError('invalid-reservation-ttl');
+    this.reservationTtl = ttl;
     this.currentTime = options.now ?? 1_000_000;
     const profiles = options.profiles ?? CHAIN_PROFILES;
     if (!profiles.length) throw new EscrowSpecError('no-chain-profiles');
@@ -217,6 +239,21 @@ export class BridgeEscrowModel {
       throw new EscrowSpecError('clock-must-not-go-backwards');
     }
     this.currentTime = value;
+  }
+
+  /**
+   * Governance-only reservation TTL update. Applies only to reservations
+   * created after the change; existing reservations keep their recorded
+   * expiry so accepted transfers are never repriced retroactively.
+   */
+  setReservationTtl(caller: string, ttl: number): void {
+    this.onlyGovernance(caller);
+    if (!Number.isSafeInteger(ttl) || ttl < 1) throw new EscrowSpecError('invalid-reservation-ttl');
+    this.reservationTtl = ttl;
+  }
+
+  get reservationTtlValue(): number {
+    return this.reservationTtl;
   }
 
   profileFor(chainId: string): ChainProfile {
@@ -278,6 +315,7 @@ export class BridgeEscrowModel {
     ledger.held += record.message.amount;
     record.status = 'locked';
     record.finalizedAt = this.currentTime;
+    record.reservationExpiresAt = this.currentTime + this.reservationTtl;
   }
 
   /** Bounded batch finalization: the bound is checked before any work. */
@@ -320,7 +358,62 @@ export class BridgeEscrowModel {
     ledger.held -= record.message.amount;
     ledger.refunded += record.message.amount;
     record.status = 'refunded';
+    record.reservationExpiresAt = undefined;
     this.consumed.add(id);
+  }
+
+  /**
+   * Release an expired liquidity reservation. Only locked transfers whose
+   * reservation expiry has passed may be released; the amount returns to
+   * available liquidity (held is reduced) and the transfer is marked
+   * refunded so it can never be delivered afterwards. Releasing is
+   * idempotent-safe: a second call fails with `reservation-not-expired` or
+   * `transfer-not-locked`.
+   */
+  releaseExpiredReservation(id: string, caller: string): void {
+    this.onlyGovernance(caller);
+    const record = this.requireTransfer(id);
+    if (record.status !== 'locked') throw new EscrowSpecError('transfer-not-locked');
+    if (record.reservationExpiresAt === undefined || this.currentTime < record.reservationExpiresAt) {
+      throw new EscrowSpecError('reservation-not-expired');
+    }
+    const ledger = this.ledgerFor(record.message.sourceChain, record.message.token);
+    ledger.held -= record.message.amount;
+    ledger.refunded += record.message.amount;
+    record.status = 'refunded';
+    record.reservationExpiresAt = undefined;
+    this.consumed.add(id);
+  }
+
+  /** Ids of locked transfers whose reservation has expired at `now`. */
+  expiredReservationIds(): string[] {
+    return [...this.transfers]
+      .filter(([, record]) =>
+        record.status === 'locked' &&
+        record.reservationExpiresAt !== undefined &&
+        this.currentTime >= record.reservationExpiresAt)
+      .map(([id]) => id);
+  }
+
+  /**
+   * Withdraw available liquidity back to LPs. Withdrawals may never consume
+   * reserves backing pending user liabilities: the amount must fit within
+   * `deposited - held - delivered - refunded - fees - withdrawn`, i.e. the
+   * unencumbered balance. Withdrawals are blocked while frozen.
+   */
+  withdraw(chainId: string, token: string, amount: bigint, caller: string): void {
+    this.onlyGovernance(caller);
+    if (this.isFrozen) throw new EscrowSpecError('frozen');
+    if (typeof amount !== 'bigint' || amount <= 0n) throw new EscrowSpecError('invalid-withdraw-amount');
+    const ledger = this.ledgerFor(chainId, token);
+    const available = this.availableLiquidity(ledger);
+    if (amount > available) throw new EscrowSpecError('insufficient-available-liquidity');
+    ledger.withdrawn += amount;
+  }
+
+  /** Unencumbered liquidity that may be withdrawn without touching held reserves. */
+  availableLiquidity(ledger: Ledger): bigint {
+    return ledger.deposited - ledger.held - ledger.delivered - ledger.refunded - ledger.fees - ledger.withdrawn;
   }
 
   /** Bounded refund sweep used during containment and recovery. */
@@ -448,11 +541,22 @@ export class BridgeEscrowModel {
     const violations: string[] = [];
     for (const [key, ledger] of this.ledgers) {
       const perChain = (violation: string) => violations.push(`${violation}:${key}`);
-      if (ledger.deposited !== ledger.held + ledger.delivered + ledger.refunded + ledger.fees) {
+      if (ledger.deposited !== ledger.held + ledger.delivered + ledger.refunded + ledger.fees + ledger.withdrawn) {
         perChain('C-1');
       }
       if (ledger.observedBalance !== undefined && ledger.held > ledger.observedBalance) perChain('C-2');
-      if (ledger.deposited < 0n || ledger.held < 0n || ledger.delivered < 0n || ledger.refunded < 0n || ledger.fees < 0n) perChain('C-6');
+      if (
+        ledger.deposited < 0n || ledger.held < 0n || ledger.delivered < 0n ||
+        ledger.refunded < 0n || ledger.fees < 0n || ledger.withdrawn < 0n
+      ) perChain('C-6');
+      // C-11: withdrawals must never exceed unencumbered liquidity.
+      if (this.availableLiquidity(ledger) < 0n) perChain('C-11');
+    }
+    // C-12: every locked transfer must carry a reservation expiry.
+    for (const [id, record] of this.transfers) {
+      if (record.status === 'locked' && record.reservationExpiresAt === undefined) {
+        violations.push(`C-12:${id}`);
+      }
     }
     for (const [id, record] of this.transfers) {
       const sourceProfile = this.profileFor(record.message.sourceChain);
@@ -489,6 +593,8 @@ export class BridgeEscrowModel {
         delivered: ledger.delivered.toString(),
         refunded: ledger.refunded.toString(),
         fees: ledger.fees.toString(),
+        withdrawn: ledger.withdrawn.toString(),
+        reserved: ledger.held.toString(),
         observedBalance: ledger.observedBalance?.toString() ?? null,
       })),
       transfers: [...this.transfers].map(([id, record]) => ({
@@ -497,6 +603,7 @@ export class BridgeEscrowModel {
         attempts: record.attempts,
         amount: record.message.amount.toString(),
         fee: record.message.fee.toString(),
+        reservationExpiresAt: record.reservationExpiresAt ?? null,
       })),
       consumed: [...this.consumed].sort(),
     };
@@ -522,6 +629,7 @@ export class BridgeEscrowModel {
     ledger.delivered += record.message.amount - record.message.fee;
     ledger.fees += record.message.fee; // collected only on a successful delivery
     record.status = 'delivered';
+    record.reservationExpiresAt = undefined;
     this.consumed.add(record.message.id);
   }
 
@@ -593,14 +701,14 @@ export class BridgeEscrowModel {
     const key = `${chainId}:${token}`;
     let ledger = this.ledgers.get(key);
     if (!ledger) {
-      ledger = { chainId, token, deposited: 0n, held: 0n, delivered: 0n, refunded: 0n, fees: 0n };
+      ledger = { chainId, token, deposited: 0n, held: 0n, delivered: 0n, refunded: 0n, fees: 0n, withdrawn: 0n };
       this.ledgers.set(key, ledger);
     }
     return ledger;
   }
 
   private capture(): {
-    time: number; frozen: boolean; recovery: boolean; recoveries: number;
+    time: number; frozen: boolean; recovery: boolean; recoveries: number; reservationTtl: number;
     transfers: Map<string, TransferRecord>; consumed: string[]; ledgers: Map<string, Ledger>;
   } {
     return {
@@ -608,6 +716,7 @@ export class BridgeEscrowModel {
       frozen: this.isFrozen,
       recovery: this.needsRecovery,
       recoveries: this.recoveryCount,
+      reservationTtl: this.reservationTtl,
       transfers: new Map([...this.transfers].map(([id, record]) => [id, { ...record, message: record.message }])),
       consumed: [...this.consumed],
       ledgers: new Map([...this.ledgers].map(([key, ledger]) => [key, { ...ledger }])),
@@ -619,6 +728,7 @@ export class BridgeEscrowModel {
     this.isFrozen = state.frozen;
     this.needsRecovery = state.recovery;
     this.recoveryCount = state.recoveries;
+    this.reservationTtl = state.reservationTtl;
     this.transfers.clear();
     for (const [id, record] of state.transfers) this.transfers.set(id, { ...record });
     this.consumed.clear();
@@ -679,6 +789,7 @@ export function testOptions(overrides: Partial<BridgeEscrowModelOptions> = {}): 
     guardians: ['guardian'],
     parameterSet: 'escrow-conservation/1.0.0',
     now: 1_000_000,
+    reservationTtl: 86_400,
     ...overrides,
   };
 }

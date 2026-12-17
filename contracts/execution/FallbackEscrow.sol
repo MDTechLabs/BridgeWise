@@ -32,6 +32,10 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
     /// @notice Total active user entitlements per token that cannot be bypassed.
     mapping(address => uint256) public totalEntitlements;
 
+    /// @notice Outstanding obligations per token that are reserved and cannot be
+    ///         withdrawn as surplus (e.g. in-flight or pending liabilities).
+    mapping(address => uint256) public totalObligations;
+
     /// @notice List of escrowed message IDs per recipient (for enumeration).
     mapping(address => bytes32[]) public recipientMessages;
 
@@ -59,6 +63,13 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
         uint256 protectedEntitlements
     );
 
+    /// @notice Emitted when outstanding obligations are reserved or released.
+    event ObligationsUpdated(
+        address indexed token,
+        uint256 previousObligations,
+        uint256 newObligations
+    );
+
     /// @notice Thrown when a message has already been escrowed.
     error AlreadyEscrowed(bytes32 messageId);
 
@@ -79,6 +90,9 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
 
     /// @notice Thrown when the physical balance is below total entitlements.
     error SolvencyDeficit(address token, uint256 held, uint256 entitlements);
+
+    /// @notice Thrown when an obligation release exceeds the reserved obligations.
+    error InsufficientObligations(address token, uint256 requested, uint256 reserved);
 
     /// @param admin Address granted ownership.
     constructor(address admin) Ownable(admin) {}
@@ -140,8 +154,42 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
         emit TokensClaimed(messageId, msg.sender, amount);
     }
 
-    /// @notice Withdraw unencumbered surplus funds in an emergency without affecting user entitlements.
-    /// @dev Invariant EW-1 & EW-2: Physical Balance - amount >= totalEntitlements[token].
+    /// @notice Reserve outstanding obligations for a token so they cannot be withdrawn as surplus.
+    /// @dev Obligations are tracked separately from user entitlements and are additive to the
+    ///      protected reserve. Only the owner (escrow operator) may reserve obligations.
+    /// @param token  The ERC-20 token being reserved.
+    /// @param amount The amount to add to outstanding obligations.
+    function reserveObligations(address token, uint256 amount) external onlyOwner {
+        if (token == address(0)) revert ZeroAddress();
+        if (amount == 0) revert ZeroAmount();
+
+        uint256 previous = totalObligations[token];
+        totalObligations[token] = previous + amount;
+
+        emit ObligationsUpdated(token, previous, previous + amount);
+    }
+
+    /// @notice Release previously reserved obligations for a token.
+    /// @dev Cannot release more than currently reserved. Releasing obligations does not
+    ///      alter user entitlements; it only frees the obligation reserve.
+    /// @param token  The ERC-20 token whose obligations are released.
+    /// @param amount The amount to release.
+    function releaseObligations(address token, uint256 amount) external onlyOwner {
+        if (token == address(0)) revert ZeroAddress();
+        if (amount == 0) revert ZeroAmount();
+
+        uint256 reserved = totalObligations[token];
+        if (amount > reserved) revert InsufficientObligations(token, amount, reserved);
+
+        uint256 previous = reserved;
+        totalObligations[token] = reserved - amount;
+
+        emit ObligationsUpdated(token, previous, reserved - amount);
+    }
+
+    /// @notice Withdraw unencumbered surplus funds in an emergency without affecting user entitlements
+    ///         or reserves backing outstanding obligations.
+    /// @dev Invariant EW-1 & EW-2: Physical Balance - amount >= totalEntitlements[token] + totalObligations[token].
     /// @param token Address of the token.
     /// @param to Destination address for surplus funds.
     /// @param amount Amount to withdraw.
@@ -155,9 +203,11 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
 
         uint256 held = IERC20(token).balanceOf(address(this));
         uint256 entitlements = totalEntitlements[token];
+        uint256 obligations = totalObligations[token];
+        uint256 protectedReserve = entitlements + obligations;
 
-        if (held < entitlements) revert SolvencyDeficit(token, held, entitlements);
-        uint256 availableSurplus = held - entitlements;
+        if (held < protectedReserve) revert SolvencyDeficit(token, held, protectedReserve);
+        uint256 availableSurplus = held - protectedReserve;
 
         if (amount > availableSurplus) {
             revert CannotBypassUserEntitlements(token, amount, availableSurplus);
@@ -165,7 +215,7 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
 
         IERC20(token).safeTransfer(to, amount);
 
-        emit EmergencyWithdrawalExecuted(token, to, amount, availableSurplus - amount, entitlements);
+        emit EmergencyWithdrawalExecuted(token, to, amount, availableSurplus - amount, protectedReserve);
     }
 
     /// @notice Check claimable balance for a recipient and token.
@@ -177,11 +227,12 @@ contract FallbackEscrow is Ownable, ReentrancyGuard {
     }
 
     /// @notice Get unencumbered surplus available for emergency withdrawal.
+    /// @dev Surplus excludes both user entitlements and reserved outstanding obligations.
     function getAvailableSurplus(address token) external view returns (uint256) {
         uint256 held = IERC20(token).balanceOf(address(this));
-        uint256 entitlements = totalEntitlements[token];
-        if (held <= entitlements) return 0;
-        return held - entitlements;
+        uint256 protectedReserve = totalEntitlements[token] + totalObligations[token];
+        if (held <= protectedReserve) return 0;
+        return held - protectedReserve;
     }
 
     /// @notice Get all escrowed message IDs for a recipient.

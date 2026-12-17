@@ -14,6 +14,17 @@ export interface FeeBreakdownProps {
   /** Token symbol, e.g. "USDC" */
   token: string;
   /**
+   * Optional principal (amount being bridged, in token units). When provided,
+   * the breakdown distinguishes principal from fees and derives the minimum
+   * received amount.
+   */
+  principal?: number;
+  /**
+   * Optional explicit minimum received amount (in token units). Takes
+   * precedence over the value derived from principal, fees and slippage.
+   */
+  minReceived?: number;
+  /**
    * Optional: display fees as USD equivalents alongside token amounts.
    * Pass the USD price of 1 token unit to enable this.
    */
@@ -22,6 +33,11 @@ export interface FeeBreakdownProps {
    * Optional slippage tolerance percentage shown as an informational row.
    */
   slippagePercent?: number;
+  /**
+   * Optional quote validity window end (epoch ms). When the quote is expired
+   * the breakdown is flagged so stale estimates are never presented as final.
+   */
+  quoteValidUntil?: number;
   /** Loading state — shows skeleton rows */
   isLoading?: boolean;
   /** Additional className for the outer wrapper */
@@ -179,12 +195,30 @@ export function TransactionFeeBreakdown({
   bridgeFee,
   gasFee,
   token,
+  principal,
+  minReceived,
   tokenPriceUsd,
   slippagePercent,
+  quoteValidUntil,
   isLoading = false,
   className,
 }: FeeBreakdownProps) {
   const totalFee = bridgeFee + gasFee;
+
+  const isExpired = quoteValidUntil != null && quoteValidUntil <= Date.now();
+
+  // Minimum received: explicit value wins, otherwise derive from principal
+  // minus fees and slippage tolerance. Never negative.
+  const derivedMinReceived =
+    principal != null
+      ? Math.max(
+          0,
+          principal -
+            totalFee -
+            (slippagePercent != null ? (principal * slippagePercent) / 100 : 0),
+        )
+      : undefined;
+  const effectiveMinReceived = minReceived ?? derivedMinReceived;
 
   return (
     <>
@@ -220,6 +254,20 @@ export function TransactionFeeBreakdown({
           Fee Breakdown
         </p>
 
+        {isExpired && (
+          <p
+            role="alert"
+            style={{
+              margin: '0 0 0.75rem',
+              fontSize: '0.75rem',
+              color: 'rgb(251,191,36)',
+            }}
+          >
+            This quote has expired. Refresh to get a current estimate before
+            executing.
+          </p>
+        )}
+
         {isLoading ? (
           <>
             <SkeletonRow />
@@ -228,6 +276,16 @@ export function TransactionFeeBreakdown({
           </>
         ) : (
           <>
+            {principal != null && (
+              <FeeRow
+                label="Principal"
+                sublabel="Amount being bridged"
+                amount={principal}
+                token={token}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
+
             <FeeRow
               label="Bridge fee"
               sublabel="Charged by the bridge protocol"
@@ -283,6 +341,16 @@ export function TransactionFeeBreakdown({
               tokenPriceUsd={tokenPriceUsd}
               highlight
             />
+
+            {effectiveMinReceived != null && (
+              <FeeRow
+                label="Minimum received"
+                sublabel="After fees and max slippage"
+                amount={effectiveMinReceived}
+                token={token}
+                tokenPriceUsd={tokenPriceUsd}
+              />
+            )}
           </>
         )}
       </div>
