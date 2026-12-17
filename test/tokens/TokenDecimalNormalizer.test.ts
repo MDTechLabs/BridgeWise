@@ -80,13 +80,41 @@ describe("TokenDecimalNormalizer", () => {
       expect(await normalizer.getDecimals(STELLAR_CHAIN_ID, USDC_ID)).to.equal(7);
     });
 
-    it("lets the owner overwrite an existing config", async () => {
+    it("rejects changing the decimals of a registered pair", async () => {
       const { normalizer, owner } = await deploy();
 
       await normalizer.connect(owner).registerDecimalConfig(ETH_CHAIN_ID, USDC_ID, 6);
-      await normalizer.connect(owner).registerDecimalConfig(ETH_CHAIN_ID, USDC_ID, 8);
+      await expect(
+        normalizer.connect(owner).registerDecimalConfig(ETH_CHAIN_ID, USDC_ID, 8)
+      ).to.be.revertedWithCustomError(normalizer, "DecimalsImmutable");
+      await normalizer.connect(owner).registerDecimalConfig(ETH_CHAIN_ID, USDC_ID, 6);
 
-      expect(await normalizer.getDecimals(ETH_CHAIN_ID, USDC_ID)).to.equal(8);
+      expect(await normalizer.getDecimals(ETH_CHAIN_ID, USDC_ID)).to.equal(6);
+    });
+
+    it("checks a local token's own decimals at registration", async () => {
+      const { normalizer } = await deploy();
+      const token = await (await ethers.getContractFactory("FeeOnTransferToken")).deploy(0n);
+      const address = await token.getAddress();
+
+      await expect(normalizer.registerLocalToken(address, 6)).to.be.revertedWithCustomError(
+        normalizer,
+        "DecimalsMismatch"
+      );
+      await normalizer.registerLocalToken(address, 18);
+      const { chainId } = await ethers.provider.getNetwork();
+      expect(await normalizer.getDecimals(chainId, ethers.zeroPadValue(address, 32))).to.equal(18);
+    });
+
+    it("rejects an address that cannot report decimals", async () => {
+      const { normalizer, other } = await deploy();
+
+      for (const address of [other.address, await normalizer.getAddress()]) {
+        await expect(normalizer.registerLocalToken(address, 18)).to.be.revertedWithCustomError(
+          normalizer,
+          "DecimalsUnreadable"
+        );
+      }
     });
 
     it("reverts when a non-owner calls registerDecimalConfig", async () => {
@@ -311,6 +339,76 @@ describe("TokenDecimalNormalizer", () => {
       await expect(
         normalizer.normalizeForRoute(1_000_000n, ETH_CHAIN_ID, USDC_ID, 999, USDC_ID)
       ).to.be.revertedWithCustomError(normalizer, "UnknownDecimalConfig");
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Overflow bounds
+  // -------------------------------------------------------------------------
+  describe("uint128 bound", () => {
+    const max = 2n ** 128n - 1n;
+
+    it("accepts the largest scale-down result and rejects the next one", async () => {
+      const { normalizer } = await deploy();
+
+      expect(await normalizer.normalize(max * 10n, 7, 6)).to.equal(max);
+      await expect(normalizer.normalize((max + 1n) * 10n, 7, 6)).to.be.revertedWithCustomError(
+        normalizer,
+        "ScaleOverflow"
+      );
+      await expect(normalizer.normalizeDown(ethers.MaxUint256, 7, 6)).to.be.revertedWithCustomError(
+        normalizer,
+        "ScaleOverflow"
+      );
+    });
+
+    it("bounds routes whose decimals match", async () => {
+      const { normalizer } = await deploy();
+      await normalizer.registerDecimalConfig(ETH_CHAIN_ID, USDC_ID, 6);
+      await normalizer.registerDecimalConfig(POLYGON_CHAIN_ID, USDC_ID, 6);
+
+      await expect(
+        normalizer.normalizeForRoute(max + 1n, ETH_CHAIN_ID, USDC_ID, POLYGON_CHAIN_ID, USDC_ID)
+      ).to.be.revertedWithCustomError(normalizer, "ScaleOverflow");
+    });
+
+    it("rejects out-of-range decimals instead of panicking", async () => {
+      const { normalizer } = await deploy();
+
+      await expect(normalizer.isExactlyRepresentable(1n, 200, 0)).to.be.revertedWithCustomError(
+        normalizer,
+        "InvalidDecimals"
+      );
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Rounding direction
+  // -------------------------------------------------------------------------
+  describe("rounding direction", () => {
+    it("rounds payouts down and amounts owed up", async () => {
+      const { normalizer } = await deploy();
+
+      for (const [amount, down, up] of [
+        [0n, 0n, 0n],
+        [1n, 0n, 1n],
+        [10n, 1n, 1n],
+        [11n, 1n, 2n],
+      ]) {
+        const [floored] = await normalizer.normalizeDown(amount, 7, 6);
+        expect(floored).to.equal(down);
+        expect(await normalizer.normalizeUp(amount, 7, 6)).to.equal(up);
+      }
+    });
+
+    it("rejects a rounded-up result above uint128", async () => {
+      const { normalizer } = await deploy();
+      const max = 2n ** 128n - 1n;
+
+      await expect(normalizer.normalizeUp(max * 10n + 1n, 7, 6)).to.be.revertedWithCustomError(
+        normalizer,
+        "ScaleOverflow"
+      );
     });
   });
 
