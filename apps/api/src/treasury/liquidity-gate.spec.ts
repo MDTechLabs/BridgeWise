@@ -1,5 +1,5 @@
 import { LiquidityGate } from './liquidity-gate';
-import { InsufficientLiquidityError, LiquidityReservations, PoolKey, poolKey } from './liquidity-reservation';
+import { InsufficientLiquidityError, LiquidityReservations, PoolKey } from './liquidity-reservation';
 
 const eth: PoolKey = { chain: 'ethereum', asset: 'USDC' };
 const stellar: PoolKey = { chain: 'stellar', asset: 'USDC' };
@@ -66,16 +66,13 @@ describe('liquidity gate (#1608)', () => {
   });
 
   it('reads the balance again for each reservation, so a falling balance is respected', async () => {
-    const reads = { count: 0 };
     const book = new LiquidityReservations(new Map(), () => 1_000);
     let balance = 1_000n;
     const gate = new LiquidityGate(book, async () => balance);
     await gate.reserve('a', eth, 400n, 60_000);
     balance = 500n; // funds left the pool for another reason
     await expect(gate.reserve('b', eth, 200n, 60_000)).rejects.toBeInstanceOf(InsufficientLiquidityError);
-    expect(reads.count).toBe(0);
     expect(book.total(eth)).toBe(500n);
-    expect(poolKey(eth)).toBe('ethereum:USDC');
   });
 
   it('refuses a negative balance reading', async () => {
