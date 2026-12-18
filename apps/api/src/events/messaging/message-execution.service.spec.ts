@@ -31,6 +31,13 @@ describe('MessageExecutionService', () => {
     expect(codeOf(() => svc.assertCanExecute(msg))).toBe('ALREADY_EXECUTED');
   });
 
+  it('refuses a message whose source block was reorged after the proof (#1611)', () => {
+    svc.recordProofOutcome('m1', 'verified', undefined, Date.now(), '0xaaa');
+    expect(codeOf(() => svc.assertCanExecute({ ...msg, sourceBlockHash: '0xbbb' }))).toBe('SOURCE_REORGED');
+    expect(codeOf(() => svc.assertCanExecute({ ...msg, sourceHead: 9 }))).toBe('SOURCE_REORGED');
+    expect(codeOf(() => svc.assertCanExecute({ ...msg, sourceBlockHash: '0xaaa' }))).toBeUndefined();
+  });
+
   it('recovers late-registered events idempotently', () => {
     correlator.correlate({ txHash: 'a', eventIndex: 0, correlationKey: 'k', type: 't' });
     correlator.registerTransfer({ transferId: 't1', correlationKey: 'k' });
