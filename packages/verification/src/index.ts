@@ -12,3 +12,6 @@ export * from "./light-client";
 export * from "./commitment";
 export * from "./payload-encoding";
 export * from "./schema-adapters";
+export * from "./message-hashing";
+export * from "./relayer-auth";
+export * from "./tx-inclusion";
