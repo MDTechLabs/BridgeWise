@@ -12,3 +12,4 @@ export * from "./light-client";
 export * from "./commitment";
 export * from "./payload-encoding";
 export * from "./schema-adapters";
+export * from "./proof-versioning";
