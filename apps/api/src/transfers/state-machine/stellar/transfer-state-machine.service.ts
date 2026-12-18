@@ -69,6 +69,23 @@ export class TransferStateMachineService {
     return this.get(transferId);
   }
 
+  /**
+   * Completes a confirmed transfer. Duplicate submissions from relayers are
+   * safe: completing an already completed transfer returns it unchanged
+   * without a second history entry. A transfer in any other state that cannot
+   * reach `completed` (for example `refunded`) is still rejected (#1596).
+   */
+  complete(transferId: string): TransferLifecycle {
+    const entry = this.machines.get(transferId);
+    if (!entry) {
+      throw new NotFoundException(`No state machine found for transfer ${transferId}`);
+    }
+    if (entry.current === 'completed') {
+      return this.get(transferId);
+    }
+    return this.transition(transferId, 'completed');
+  }
+
   // Recovery: reset a stuck failed transfer back to a prior recoverable state
   recover(transferId: string): TransferLifecycle {
     const entry = this.machines.get(transferId);
