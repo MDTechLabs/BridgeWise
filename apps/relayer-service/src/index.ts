@@ -17,6 +17,13 @@ export {
   computeMessageFingerprint,
   DEFAULT_DUPLICATE_DETECTOR_CONFIG,
 } from './dedup/duplicate-message-detector';
+export { SourceChainRateLimiter } from './rate-limit/source-chain-rate-limiter';
+export type {
+  SourceChainRateLimitRule,
+  RateLimitRejectionCode,
+  RateLimitCheckResult,
+  SourceChainRateLimitSnapshot,
+} from './rate-limit/source-chain-rate-limiter';
 export {
   validateCrossChainMessage,
   isValidCrossChainMessage,
