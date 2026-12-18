@@ -114,4 +114,22 @@ describe('TransferStateMachine', () => {
     expect(state.createdAt).toBeGreaterThan(0);
     expect(state.updatedAt).toBeGreaterThan(0);
   });
+
+  it('applies validated transitions and treats duplicates as no-ops', () => {
+    const sm = new TransferStateMachine('transfer-2');
+    sm.applyValidatedTransition({ next: 'VALIDATING', actor: 'user' });
+    expect(sm.currentState).toBe('VALIDATING');
+
+    const before = sm.events.length;
+    sm.applyValidatedTransition({ next: 'VALIDATING', actor: 'user' });
+    expect(sm.currentState).toBe('VALIDATING');
+    expect(sm.events).toHaveLength(before);
+
+    sm.applyValidatedTransition({
+      next: 'ROUTE_SELECTED',
+      actor: 'relayer',
+      evidence: { routeValidated: true },
+    });
+    expect(sm.currentState).toBe('ROUTE_SELECTED');
+  });
 });
