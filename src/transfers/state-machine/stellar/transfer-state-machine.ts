@@ -5,6 +5,12 @@ import {
   TransferLifecycle,
   TransferState,
 } from './types';
+import {
+  TransferTransitionRequest,
+  TransferTransitionValidation,
+  TransferTransitionValidationError,
+  validateTransferTransition,
+} from './transition-validator';
 
 /**
  * Allowed state transitions for the transfer lifecycle.
@@ -82,6 +88,36 @@ export class TransferStateMachine {
 
   nextStates(): TransferState[] {
     return [...ALLOWED_TRANSITIONS[this.lifecycle.currentState]];
+  }
+
+  /** Validate a transition against the explicit actor/evidence rules. */
+  validateTransition(
+    request: Omit<TransferTransitionRequest, 'current'>,
+  ): TransferTransitionValidation {
+    return validateTransferTransition({
+      ...request,
+      current: this.lifecycle.currentState,
+    });
+  }
+
+  /**
+   * Apply a validated transition. Duplicate delivery of the current state is
+   * an idempotent no-op. Throws on invalid transitions, actors or evidence.
+   */
+  applyValidatedTransition(
+    request: Omit<TransferTransitionRequest, 'current'>,
+  ): TransferState {
+    const validation = this.validateTransition(request);
+    if (!validation.allowed) {
+      throw new TransferTransitionValidationError(
+        validation.code ?? 'INVALID_TRANSITION',
+        validation.reason ?? 'Invalid transfer transition',
+      );
+    }
+    if (validation.idempotent) {
+      return this.lifecycle.currentState;
+    }
+    return this.transition(request.next, `Validated actor: ${request.actor}`);
   }
 
   transition(next: TransferState, reason?: string): TransferState {
