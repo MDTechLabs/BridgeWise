@@ -39,6 +39,12 @@ export class LiquidityReservations {
     return this.totals.get(poolKey(pool)) ?? 0n;
   }
 
+  /** Replaces the pool's total with a fresh reading. Existing reservations are kept, so available() may go to 0 or below. */
+  setTotal(pool: PoolKey, amount: bigint): void {
+    if (amount < 0n) throw new Error('pool total must not be negative');
+    this.totals.set(poolKey(pool), amount);
+  }
+
   reserved(pool: PoolKey): bigint {
     let sum = 0n;
     for (const r of this.reservations.values()) {

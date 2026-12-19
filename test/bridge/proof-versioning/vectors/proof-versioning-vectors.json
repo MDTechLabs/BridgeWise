@@ -1,0 +1,53 @@
+{
+  "envelopeMagic": "0x42575046",
+  "validEnvelopes": [
+    {
+      "name": "v1-quorum-empty-flags",
+      "version": 1,
+      "proofType": 1,
+      "flags": 0,
+      "payload": "0xdeadbeef01020304",
+      "encoded": "0x425750460001010000000008deadbeef01020304"
+    },
+    {
+      "name": "v2-state-bound-strict-finality-flag",
+      "version": 2,
+      "proofType": 2,
+      "flags": 1,
+      "payload": "0x11223344556677889900aabbccddeeff",
+      "encoded": "0x42575046000202010000001011223344556677889900aabbccddeeff"
+    }
+  ],
+  "malformedEnvelopes": [
+    {
+      "name": "too-short-header",
+      "encoded": "0x425750460001",
+      "expectedSolidityError": "EnvelopeTooShort",
+      "expectedTsError": "ENVELOPE_TOO_SHORT"
+    },
+    {
+      "name": "wrong-magic",
+      "encoded": "0xdeadbeef000101000000000401020304",
+      "expectedSolidityError": "InvalidEnvelopeMagic",
+      "expectedTsError": "INVALID_MAGIC"
+    },
+    {
+      "name": "reserved-flag-bit-set",
+      "encoded": "0x42575046000101020000000401020304",
+      "expectedSolidityError": "ReservedEnvelopeFlagsSet",
+      "expectedTsError": "RESERVED_FLAGS_SET"
+    },
+    {
+      "name": "trailing-garbage-bytes",
+      "encoded": "0x42575046000101000000000401020304ffff",
+      "expectedSolidityError": "EnvelopePayloadLengthMismatch",
+      "expectedTsError": "PAYLOAD_LENGTH_MISMATCH"
+    },
+    {
+      "name": "truncated-payload",
+      "encoded": "0x42575046000101000000000801020304",
+      "expectedSolidityError": "EnvelopePayloadLengthMismatch",
+      "expectedTsError": "PAYLOAD_LENGTH_MISMATCH"
+    }
+  ]
+}

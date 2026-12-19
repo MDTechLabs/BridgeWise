@@ -109,7 +109,7 @@ contract BridgeWrappedToken is ERC20, ERC20Burnable, AccessControl {
     }
 
     /// @notice Mint `amount` of wrapped tokens to `to`. Restricted to `MINTER_ROLE`.
-    function mint(address to, uint256 amount) external onlyRole(MINTER_ROLE) {
+    function mint(address to, uint256 amount) external virtual onlyRole(MINTER_ROLE) {
         _mint(to, amount);
     }
 
@@ -117,6 +117,7 @@ contract BridgeWrappedToken is ERC20, ERC20Burnable, AccessControl {
     ///         asset identifier and decimals against the registry metadata.
     function mintValidated(address to, uint256 amount, bytes32 hopAssetId, uint8 hopDecimals)
         external
+        virtual
         onlyRole(MINTER_ROLE)
     {
         validateHop(hopAssetId, hopDecimals);
