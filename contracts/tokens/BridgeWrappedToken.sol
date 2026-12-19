@@ -37,6 +37,9 @@ contract BridgeWrappedToken is ERC20, ERC20Burnable, AccessControl {
     /// @notice Emitted when registry metadata is refreshed by an admin.
     event AssetMetadataUpdated(bytes32 indexed assetId, uint8 decimals, bool isWrappedNative);
 
+    /// @notice Thrown when a caller attempts to burn tokens directly outside the canonical bridge.
+    error DirectBurnDisabled();
+
     /// @param name_ ERC-20 name (e.g. "Bridged USDC").
     /// @param symbol_ ERC-20 symbol (e.g. "bwUSDC").
     /// @param bridgeVault Address of the Bridge Vault contract granted mint/burn rights.
@@ -122,6 +125,13 @@ contract BridgeWrappedToken is ERC20, ERC20Burnable, AccessControl {
     {
         validateHop(hopAssetId, hopDecimals);
         _mint(to, amount);
+    }
+
+    /// @notice Direct self-burning is disabled so burn authorization remains strictly
+    ///         scoped to the canonical bridge (`BURNER_ROLE`), preserving supply and
+    ///         reserve accounting invariants.
+    function burn(uint256) public pure override {
+        revert DirectBurnDisabled();
     }
 
     /// @notice Burn `amount` from `account` (subject to allowance). Restricted to

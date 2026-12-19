@@ -1,0 +1,276 @@
+{
+  "specVersion": 1,
+  "generator": "scripts/generate-message-hashing-vectors.mjs",
+  "constants": {
+    "domainName": "BridgeWise",
+    "domainVersion": "1",
+    "domainNameHash": "0x55b13b78cbd5772a6829f138ce1074673698a1a6d7f8a329b14dc6786112e51f",
+    "domainVersionHash": "0xc89efdaa54c0f20c7adf612882df0950f5a951637e0307cdcb4c672f298b8bc6",
+    "bridgeWiseDomainTypehash": "0xd608f2945dc681abeba53340eed23a624f85591b1e0599243f049a2494742229",
+    "bridgeMessageTypehash": "0xfa03c342139424df12a253455b9518286ecbea1cebcaa868591778c4c60cf9ef"
+  },
+  "validators": [
+    "0x7C944F33a472f16B19e247909df49446eBCC7f63",
+    "0xB5007752Ce9Ce4b43502b2d2bdc354Df02De9424",
+    "0xD2013F0D18f3154048411C42b9c3aC6400784eFf"
+  ],
+  "threshold": 2,
+  "vectors": [
+    {
+      "id": "standard-erc20-transfer",
+      "description": "Standard ERC-20 transfer from Ethereum (1) to Arbitrum (42161)",
+      "domain": {
+        "name": "BridgeWise",
+        "version": "1",
+        "sourceChainId": "1",
+        "targetChainId": "42161",
+        "bridgeAddress": "0x000000000000000000000000000000000000BEEF"
+      },
+      "payloadHex": "0x627269646765776973653a65726332303a7472616e73666572",
+      "message": {
+        "messageId": "0x1dc3ca9747d6bb416ee68af95151ef6bfdebec0afe05e7dce4ffbce0b1206c66",
+        "sender": "0x1111111111111111111111111111111111111111",
+        "recipient": "0x2222222222222222222222222222222222222222",
+        "token": "0x3333333333333333333333333333333333333333",
+        "amount": "1000000000000000000",
+        "nonce": "7",
+        "deadline": "1900000000",
+        "payloadHash": "0xe2de9d995f85b4808f6a5446a9687833087332a8aca32e0f0b97e4b481f30c96"
+      },
+      "expected": {
+        "messageId": "0x1dc3ca9747d6bb416ee68af95151ef6bfdebec0afe05e7dce4ffbce0b1206c66",
+        "payloadHash": "0xe2de9d995f85b4808f6a5446a9687833087332a8aca32e0f0b97e4b481f30c96",
+        "domainSeparator": "0x118ee14fd58981fb3782595b48fe29db94e1b45dd6d3fbd6b3fe5643ce5ee608",
+        "structHash": "0x577a127deaad6dda91149dd54ed5d084742d5ebe05f693a4a340b7e6693eeb43",
+        "digest": "0xea5da7817b0edebe79282fbafac61937a4f69bfe302cc07831b16ad8da745a10"
+      },
+      "signatures": [
+        {
+          "signer": "0x7C944F33a472f16B19e247909df49446eBCC7f63",
+          "r": "0xd6fd6708858a8c5c244999c767513ba53f68f23be571083049dbc975dee53172",
+          "s": "0x3eb369410cdbb674cecea0eaba97fe02ecd03a0faba168c1054e8005bf48f3cf",
+          "v": 27
+        },
+        {
+          "signer": "0xB5007752Ce9Ce4b43502b2d2bdc354Df02De9424",
+          "r": "0xb8470b173bc7b5dfb2e6589e19efe7df5d3fbe3c8b94b4c46a43425cb2345039",
+          "s": "0x33c8cc9eeb39461fda605f39e79f6be59be14b0717864236935f1727c0287dae",
+          "v": 27
+        },
+        {
+          "signer": "0xD2013F0D18f3154048411C42b9c3aC6400784eFf",
+          "r": "0x6982d95bd82f3194c6b4e10bcde4ee135fd80e5ec538e1e831e93cc4ea544f26",
+          "s": "0x5e85d27b066836baa9e155b5eddff63d5eec7ec24e91f51621907849d87719c0",
+          "v": 27
+        }
+      ]
+    },
+    {
+      "id": "native-empty-payload",
+      "description": "Native token transfer (token = address(0)) with empty 0x payload and nonce 0",
+      "domain": {
+        "name": "BridgeWise",
+        "version": "1",
+        "sourceChainId": "10",
+        "targetChainId": "8453",
+        "bridgeAddress": "0x000000000000000000000000000000000000CAFE"
+      },
+      "payloadHex": "0x",
+      "message": {
+        "messageId": "0x7ad713742e0b25ea7621878f4e957c44483c5f2c9b5238a7a3d6af88ead0158f",
+        "sender": "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "recipient": "0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        "token": "0x0000000000000000000000000000000000000000",
+        "amount": "1",
+        "nonce": "0",
+        "deadline": "1950000000",
+        "payloadHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+      },
+      "expected": {
+        "messageId": "0x7ad713742e0b25ea7621878f4e957c44483c5f2c9b5238a7a3d6af88ead0158f",
+        "payloadHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+        "domainSeparator": "0x0aa677ea02f666bd31ccec5d6a2a7d17d260cfd618bd6ba7f41576ad1bfc2ea9",
+        "structHash": "0x94693d1e5ff8cf49b94607539ffea59f889ec8e4ca0c133cf8e282d42b95ab8d",
+        "digest": "0x26689664a82f99d06371a83f6bb02b318b65b862afc7f8fef45f14a706177956"
+      },
+      "signatures": [
+        {
+          "signer": "0x7C944F33a472f16B19e247909df49446eBCC7f63",
+          "r": "0x64211020c3ceb50cc41c193e17b5137c29ecd94fc896f9942782cb6c1965e32c",
+          "s": "0x6a68b41d8bab2dfae621e65790810d799db2b0b0e6e6eeb2d2608107df445c44",
+          "v": 28
+        },
+        {
+          "signer": "0xB5007752Ce9Ce4b43502b2d2bdc354Df02De9424",
+          "r": "0xf6711e818854c366e33ef3f6ca5d031a1f0346c3b383fbfa5b93dc1f7afe1a05",
+          "s": "0x78d25851297074e750b25096fb805f2887d3e0a733d84664808ebbacdcfccc66",
+          "v": 28
+        },
+        {
+          "signer": "0xD2013F0D18f3154048411C42b9c3aC6400784eFf",
+          "r": "0x63ee94a14772b8e58fc0b920a60d59a8677b3201c5603e76f7fa2a1c58f57e76",
+          "s": "0x02030f361aba6e29c45e5fa9b1b4e83a2122a6df4130ae5969fc424ac1301275",
+          "v": 28
+        }
+      ]
+    },
+    {
+      "id": "governance-max-boundaries",
+      "description": "Boundary vector with max uint256 amount, max uint256 deadline, and multi-word payload",
+      "domain": {
+        "name": "BridgeWise",
+        "version": "1",
+        "sourceChainId": "1",
+        "targetChainId": "31337",
+        "bridgeAddress": "0x000000000000000000000000000000000000DEAD"
+      },
+      "payloadHex": "0xabababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+      "message": {
+        "messageId": "0x1ffba5ec1dba4ac32121adf9a3c666ab33bac689424bb1bf2346778a4ba0e8b3",
+        "sender": "0x1234567890AbcdEF1234567890aBcdef12345678",
+        "recipient": "0x9999999999999999999999999999999999999999",
+        "token": "0x4444444444444444444444444444444444444444",
+        "amount": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+        "nonce": "42",
+        "deadline": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+        "payloadHash": "0x292218a7602cf4ff7f4e2f3dfca398dcc7dae2ab1d7c933e46676f5531310a2b"
+      },
+      "expected": {
+        "messageId": "0x1ffba5ec1dba4ac32121adf9a3c666ab33bac689424bb1bf2346778a4ba0e8b3",
+        "payloadHash": "0x292218a7602cf4ff7f4e2f3dfca398dcc7dae2ab1d7c933e46676f5531310a2b",
+        "domainSeparator": "0xe7dcae12b4263d4856c41fc24910606c2c977c1f1c395881c094ad56459feaac",
+        "structHash": "0x1b4ccf598910ba398d27eca6c6ff653894bf3c4494c3c5dc3e5d5794f7655e03",
+        "digest": "0xf9c5fd719f799a7d7e7f9c3a52658139f69064db2268994c3170cc09eb0ea3f9"
+      },
+      "signatures": [
+        {
+          "signer": "0x7C944F33a472f16B19e247909df49446eBCC7f63",
+          "r": "0x38a800579f75a4e07a9eddd46529dbef0f18767d18776f3e1d2711134ddec334",
+          "s": "0x7ff0695385f7d57b90684099714188001ff26d2d5332c0d4d3fed819f2041d0d",
+          "v": 27
+        },
+        {
+          "signer": "0xB5007752Ce9Ce4b43502b2d2bdc354Df02De9424",
+          "r": "0x701a3933dd720e37f1304fdd10f2b8ae991928ef96e7318c05b5deb78d0c7671",
+          "s": "0x1e6669dbc6c759a1f8d2b34ad8dbd2897df82d7801852a90e12599065cedb402",
+          "v": 27
+        },
+        {
+          "signer": "0xD2013F0D18f3154048411C42b9c3aC6400784eFf",
+          "r": "0x000be5e3b28a88f6a704f05f6e84c6ebfb241630bc9645b79f62829913b72544",
+          "s": "0x28e5992aa5fc97a551f04e9e66a1fd4092a681f00ddc6d2393b205bb33ea638c",
+          "v": 28
+        }
+      ]
+    },
+    {
+      "id": "reverse-lane-domain-separation",
+      "description": "Exact reverse lane of standard-erc20-transfer (42161 -> 1) verifying domain separation",
+      "domain": {
+        "name": "BridgeWise",
+        "version": "1",
+        "sourceChainId": "42161",
+        "targetChainId": "1",
+        "bridgeAddress": "0x000000000000000000000000000000000000BEEF"
+      },
+      "payloadHex": "0x627269646765776973653a65726332303a7472616e73666572",
+      "message": {
+        "messageId": "0x1574d4fe24fa9f6691ddbdf76eb9a1c599c203bb187dea8006be85bd86357ea9",
+        "sender": "0x1111111111111111111111111111111111111111",
+        "recipient": "0x2222222222222222222222222222222222222222",
+        "token": "0x3333333333333333333333333333333333333333",
+        "amount": "1000000000000000000",
+        "nonce": "7",
+        "deadline": "1900000000",
+        "payloadHash": "0xe2de9d995f85b4808f6a5446a9687833087332a8aca32e0f0b97e4b481f30c96"
+      },
+      "expected": {
+        "messageId": "0x1574d4fe24fa9f6691ddbdf76eb9a1c599c203bb187dea8006be85bd86357ea9",
+        "payloadHash": "0xe2de9d995f85b4808f6a5446a9687833087332a8aca32e0f0b97e4b481f30c96",
+        "domainSeparator": "0xdbc6d918bf6341b420cd00ff36885de132157511d4e311dbbee1b22a2b380dba",
+        "structHash": "0x3711e05907c5f24c95b0baefc09277b104e5242a1b88252a7f0a988dbc0f3050",
+        "digest": "0x2c1212feeda063b21ffd0e623503cc284b717586dc6cfe3172b54d4ec4d55270"
+      },
+      "signatures": [
+        {
+          "signer": "0x7C944F33a472f16B19e247909df49446eBCC7f63",
+          "r": "0x88a3bf0216a5296cd16e858d09d2a2b71dfb39c902a963285cf48cd0f790523c",
+          "s": "0x1a2e73f7384ce3593a8725e895158653c06a2a5df5ef86d71f90a649f92a1d5a",
+          "v": 27
+        },
+        {
+          "signer": "0xB5007752Ce9Ce4b43502b2d2bdc354Df02De9424",
+          "r": "0x575d6a491b59b98a0408875b7665ab3adf6c8de44e2c81fdab878371882c2344",
+          "s": "0x47e306369700edbc462f138bcbf560d4352fcbecc2a24cb9b4c183eb7ff8294b",
+          "v": 28
+        },
+        {
+          "signer": "0xD2013F0D18f3154048411C42b9c3aC6400784eFf",
+          "r": "0x7f7c41058e1c8d7713e443b81b00428ba257d4822e49d251b13aedef80294427",
+          "s": "0x226697076de18b88d9a119aee70a860008d21b05778a58db7d52d4666143aa4f",
+          "v": 28
+        }
+      ]
+    },
+    {
+      "id": "sibling-deployment-isolation",
+      "description": "Same lane as standard-erc20-transfer with a different bridgeAddress",
+      "domain": {
+        "name": "BridgeWise",
+        "version": "1",
+        "sourceChainId": "1",
+        "targetChainId": "42161",
+        "bridgeAddress": "0x000000000000000000000000000000000000F00D"
+      },
+      "payloadHex": "0x627269646765776973653a65726332303a7472616e73666572",
+      "message": {
+        "messageId": "0x1dc3ca9747d6bb416ee68af95151ef6bfdebec0afe05e7dce4ffbce0b1206c66",
+        "sender": "0x1111111111111111111111111111111111111111",
+        "recipient": "0x2222222222222222222222222222222222222222",
+        "token": "0x3333333333333333333333333333333333333333",
+        "amount": "1000000000000000000",
+        "nonce": "7",
+        "deadline": "1900000000",
+        "payloadHash": "0xe2de9d995f85b4808f6a5446a9687833087332a8aca32e0f0b97e4b481f30c96"
+      },
+      "expected": {
+        "messageId": "0x1dc3ca9747d6bb416ee68af95151ef6bfdebec0afe05e7dce4ffbce0b1206c66",
+        "payloadHash": "0xe2de9d995f85b4808f6a5446a9687833087332a8aca32e0f0b97e4b481f30c96",
+        "domainSeparator": "0x13247ea4c5d77c37eafcac3c013ae1af0a258f249bc06f3262f3d579a591a6bf",
+        "structHash": "0x577a127deaad6dda91149dd54ed5d084742d5ebe05f693a4a340b7e6693eeb43",
+        "digest": "0xabff90482794e29112d2b2dae57c82a0e2354a4a87b64152432cac84a8ad2981"
+      },
+      "signatures": [
+        {
+          "signer": "0x7C944F33a472f16B19e247909df49446eBCC7f63",
+          "r": "0x5495148fea97fb0d7e83f27f3b21538479102b413af51872c2b0eb495805936f",
+          "s": "0x4da45c54721520ee78a6ce172f4c8cb40be4b20756ea5e1f064c907f6878e668",
+          "v": 28
+        },
+        {
+          "signer": "0xB5007752Ce9Ce4b43502b2d2bdc354Df02De9424",
+          "r": "0xb0415ce69bc35030dc413f54c48cf92a4faac2974316be87f72678d7e5b1a0fb",
+          "s": "0x4be03b0ed92cfa8d1480aed6c89f0a7bb44ea586c4ed11df78eff4bea19f1ee7",
+          "v": 27
+        },
+        {
+          "signer": "0xD2013F0D18f3154048411C42b9c3aC6400784eFf",
+          "r": "0x90455dc1c71fbb765532be1f75406c7f01c177f7ad606cc8b47456f97374c800",
+          "s": "0x3502e25c2ddf7f6396f8097b0b736f5bff7468d28d2a9bc0e9cf0b94cffef617",
+          "v": 27
+        }
+      ]
+    }
+  ],
+  "negativeVectors": {
+    "malleableHighS": {
+      "baseVectorId": "standard-erc20-transfer",
+      "signer": "0x7C944F33a472f16B19e247909df49446eBCC7f63",
+      "r": "0xd6fd6708858a8c5c244999c767513ba53f68f23be571083049dbc975dee53172",
+      "s": "0xc14c96bef324498b31315f15456801fbcddea2d703a7377aba83de8710ed4d72",
+      "v": 28
+    },
+    "tamperedPayloadHex": "0xdeadbeef",
+    "wrongTargetChainId": "999999"
+  }
+}
