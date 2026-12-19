@@ -36,6 +36,8 @@ jobs:
       - name: Verify token adapter risk and reconciliation specification
         run: pnpm exec jest --runInBand --runTestsByPath scripts/token-adapter-risk.spec.ts
 
+      - name: Verify token pause behavior preserves refund access
+        run: pnpm exec jest --runInBand --runTestsByPath src/escrow/token-pause/token-pause.service.spec.ts --moduleFileExtensions ts json js
       - name: Verify exact received-amount accounting specification
         run: pnpm exec jest --runInBand --runTestsByPath src/accounting/exact-received-amount/exact-received-amount-ledger.spec.ts --moduleFileExtensions ts json js
 

@@ -29,6 +29,8 @@ export interface ProofOutcome {
   status: ProofStatus;
   reason?: string;
   timestamp: number;
+  /** Hash of the source block the proof was verified against. */
+  blockHash?: string;
 }
 
 /** #1299: error codes for destination execution preconditions. */
@@ -36,6 +38,7 @@ export type PreconditionErrorCode =
   | 'ALREADY_EXECUTED'
   | 'PROOF_NOT_VERIFIED'
   | 'NOT_FINAL'
+  | 'SOURCE_REORGED'
   | 'MESSAGE_EXPIRED';
 
 export class PreconditionError extends Error {
@@ -50,6 +53,8 @@ export interface ExecutionCandidate {
   sourceBlock: number;
   /** Latest block observed on the source chain. */
   sourceHead: number;
+  /** Hash of the block that holds the source event right now. */
+  sourceBlockHash?: string;
   /** Latest finalized block on the source chain, if known. */
   sourceFinalizedBlock?: number;
   /** Unix ms expiry. */
@@ -64,8 +69,14 @@ export class MessageExecutionService {
 
   constructor(private readonly correlator: TransferEventCorrelatorService) {}
 
-  recordProofOutcome(messageId: string, status: ProofStatus, reason?: string, now = Date.now()): ProofOutcome {
-    const outcome: ProofOutcome = { messageId, status, reason, timestamp: now };
+  recordProofOutcome(
+    messageId: string,
+    status: ProofStatus,
+    reason?: string,
+    now = Date.now(),
+    blockHash?: string
+  ): ProofOutcome {
+    const outcome: ProofOutcome = { messageId, status, reason, timestamp: now, blockHash };
     this.proofs.set(messageId, outcome);
     return outcome;
   }
@@ -86,6 +97,13 @@ export class MessageExecutionService {
     const proof = this.proofs.get(m.messageId);
     if (proof?.status !== 'verified') {
       throw new PreconditionError('PROOF_NOT_VERIFIED', `proof status is ${proof?.status ?? 'unknown'}`);
+    }
+    // #1611: a proof is only good for the block it was verified against.
+    const reorged =
+      m.sourceHead < m.sourceBlock ||
+      (proof.blockHash !== undefined && m.sourceBlockHash !== undefined && proof.blockHash !== m.sourceBlockHash);
+    if (reorged) {
+      throw new PreconditionError('SOURCE_REORGED', `source block for ${m.messageId} on ${m.sourceChain} changed after proof`);
     }
     const policy = getFinalityPolicy(m.sourceChain);
     const confirmed = m.sourceHead - m.sourceBlock >= policy.confirmations;
