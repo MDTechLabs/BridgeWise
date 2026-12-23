@@ -88,4 +88,14 @@ describe("Cross-language canonical message hashing vectors (TypeScript)", () => 
       }),
     ).toThrow(/must differ/);
   });
+
+  it("rejects non-canonical domain name and version values", () => {
+    const std = suite.vectors[0];
+    expect(() =>
+      computeBridgeWiseDomainSeparator({ ...std.domain, name: "OtherBridge" }),
+    ).toThrow(/domain name must be/);
+    expect(() =>
+      computeBridgeWiseDomainSeparator({ ...std.domain, version: "2" }),
+    ).toThrow(/domain version must be/);
+  });
 });

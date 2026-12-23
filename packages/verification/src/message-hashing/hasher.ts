@@ -61,6 +61,12 @@ export function hashCanonicalPayload(payloadHex: string): `0x${string}` {
 export function computeBridgeWiseDomainSeparator(domain: BridgeWiseDomain): `0x${string}` {
   const src = BigInt(domain.sourceChainId);
   const dst = BigInt(domain.targetChainId);
+  if (domain.name !== CANONICAL_DOMAIN_NAME) {
+    throw new Error(`domain name must be "${CANONICAL_DOMAIN_NAME}"`);
+  }
+  if (domain.version !== CANONICAL_DOMAIN_VERSION) {
+    throw new Error(`domain version must be "${CANONICAL_DOMAIN_VERSION}"`);
+  }
   if (src <= 0n || dst <= 0n) {
     throw new Error("Chain IDs must be positive");
   }
@@ -71,13 +77,10 @@ export function computeBridgeWiseDomainSeparator(domain: BridgeWiseDomain): `0x$
     throw new Error("bridgeAddress must be non-zero");
   }
 
-  const nameHash = keccak256Utf8(domain.name);
-  const versionHash = keccak256Utf8(domain.version);
-
   const encoded = encodeWords([
     encodeBytes32(BRIDGEWISE_DOMAIN_TYPEHASH),
-    encodeBytes32(nameHash),
-    encodeBytes32(versionHash),
+    encodeBytes32(DOMAIN_NAME_HASH),
+    encodeBytes32(DOMAIN_VERSION_HASH),
     encodeUint256(src),
     encodeUint256(dst),
     encodeAddress(domain.bridgeAddress),
