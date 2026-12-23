@@ -17,7 +17,7 @@ export function encodeUint256(value: bigint | number | string): Uint8Array {
 }
 
 export function encodeAddress(address: string): Uint8Array {
-  if (!/^0x[0-9a-fA-F]{40}$/.test(address)) {
+  if (!/^0x[0-9a-fA-F]{40}$/i.test(address)) {
     throw new Error(`Invalid EVM address: "${address}"`);
   }
   const raw = hexToBytes(address);
