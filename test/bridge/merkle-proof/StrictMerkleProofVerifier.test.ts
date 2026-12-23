@@ -166,6 +166,27 @@ describe('StrictMerkleProofVerifier (#1626)', function () {
     ).to.be.revertedWithCustomError(verifier, 'LeafIndexOutOfRange');
   });
 
+  it('accepts the maximum proof depth boundary only for canonical encodings', async function () {
+    const { verifier } = await deployFixture();
+    const payload = '0x1234';
+    const maxDepth = 64;
+    const sibling = ethers.keccak256(ethers.toUtf8Bytes('sibling'));
+    const encoded = ethers.concat([
+      ethers.toBeHex(maxDepth, 2),
+      ...Array.from({ length: maxDepth }, () => sibling),
+    ]);
+
+    await expect(
+      verifier.verifyEncodedProof(
+        encoded,
+        maxDepth,
+        ethers.keccak256(ethers.toUtf8Bytes('root')),
+        payload,
+        0,
+      ),
+    ).to.be.revertedWithCustomError(verifier, 'InvalidMerkleProof');
+  });
+
   it('rejects malformed node encodings (non-32-byte length, trailing bytes, zero sibling, zero root, empty leaf, second-preimage)', async function () {
     const { verifier } = await deployFixture();
 

@@ -302,6 +302,23 @@ describe('SourceBlockFinalityGate (#1624)', function () {
     ).to.be.revertedWithCustomError(gate, 'StaleFinalityCheckpoint');
   });
 
+  it('rejects unauthorized attesters and unchanged accounting mutation', async function () {
+    const { gate, vault, relayer } =
+      await deployFixture();
+
+    await expect(
+      gate.connect(relayer).recordFinalizedCheckpoint(
+        SOURCE_CHAIN,
+        120,
+        ethers.keccak256(ethers.toUtf8Bytes('unauthorized-block')),
+        (await hhEthers.provider.getBlock('latest'))!.timestamp,
+      ),
+    ).to.be.revertedWithCustomError(gate, 'UnauthorizedAttester');
+
+    expect(await gate.totalExecutedTransfers()).to.equal(0n);
+    expect(await vault.mintCallCount()).to.equal(0n);
+  });
+
   it('rejects replayed transfers and removed validators after rotation', async function () {
     const { gate, admin, attester, relayer, sender, recipient, token, validators, targetChainId } =
       await deployFixture();
